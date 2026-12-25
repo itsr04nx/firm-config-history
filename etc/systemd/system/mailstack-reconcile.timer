@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch mail/SSO stack (read-only; never restarts ingress)
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=300
+AccuracySec=30
+RandomizedDelaySec=45
+
+[Install]
+WantedBy=timers.target

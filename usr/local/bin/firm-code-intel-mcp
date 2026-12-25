@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Stdio MCP server exposing Firm Sourcegraph + Graphify (graphifyy) granular AI tools."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict
+
+SG_BASE = os.getenv("FIRM_CODE_INTEL_URL", "http://127.0.0.1:17178").rstrip("/")
+GF_BASE = os.getenv("FIRM_GRAPHIFY_URL", "http://127.0.0.1:17179").rstrip("/")
+TIMEOUT_S = float(os.getenv("FIRM_CODE_INTEL_TIMEOUT", "20"))
+
+TOOLS = [
+    # --- Sourcegraph / full-text & correlation tools ---
+    {
+        "name": "code_search",
+        "description": "Sourcegraph-style indexed search across ALL 15 firm repos. Supports repo:, -repo:, file:, lang:, type:code|symbol|file|diff, case:yes, /regex/, AND queries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 40}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "find_symbols",
+        "description": "Search AST/parsed symbol definitions across all 15 firm repos (functions, classes, methods, constants, nginx routes/server_name, CSS vars, Markdown headings).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "repo": {"type": "string", "default": ""},
+                "kind": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 40},
+            },
+        },
+    },
+    {
+        "name": "find_references",
+        "description": "Find definition(s) and ALL cross-repo references/usages for a symbol, route, domain, env var name, or identifier, grouped by repo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"symbol": {"type": "string"}, "repo": {"type": "string", "default": ""}, "limit": {"type": "integer", "default": 60}},
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "correlate_entity",
+        "description": "Cross-correlate any repo, symbol, domain, endpoint, port, systemd unit, or env var across ALL 15 repos, a1-brain docs, and recent commits in ONE call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "dependency_graph",
+        "description": "Firm-wide repo-to-repo coupling graph via shared domains, ports, API endpoints, containers, and systemd units.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    # --- Graphify (graphifyy) granular AST knowledge-graph tools ---
+    {
+        "name": "graphify_stats",
+        "description": "Graphify knowledge graph summary: nodes, edges, cross-repo edges, communities, repos, version, and last build time.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "graphify_query",
+        "description": "Query the unified Firm Graphify knowledge graph (Tree-sitter AST + cross-repo edges) using BFS or DFS traversal to get scoped architectural context with far fewer tokens than grepping.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Topic, function, file, or concept to explore"},
+                "mode": {"type": "string", "enum": ["bfs", "dfs"], "default": "bfs"},
+                "depth": {"type": "integer", "default": 2},
+                "limit": {"type": "integer", "default": 30},
+            },
+            "required": ["question"],
+        },
+    },
+    {
+        "name": "graphify_explain_node",
+        "description": "Explain a specific Graphify node (function, class, file, repo hub, or cross-repo entity) with its community, repo, source file, and top connected neighbors.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target": {"type": "string", "description": "Node label, symbol name, file, or repo ID"}},
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "graphify_neighbors",
+        "description": "List direct callers, callees, imports, and cross-repo entity neighbors of a Graphify node.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"node": {"type": "string"}, "limit": {"type": "integer", "default": 30}},
+            "required": ["node"],
+        },
+    },
+    {
+        "name": "graphify_shortest_path",
+        "description": "Find the shortest dependency/call/cross-repo path between ANY two nodes, symbols, files, endpoints, or repos in the Graphify graph.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "target": {"type": "string"},
+                "directed": {"type": "boolean", "default": False},
+            },
+            "required": ["source", "target"],
+        },
+    },
+    {
+        "name": "graphify_affected",
+        "description": "Compute the blast radius (downstream/connected affected nodes grouped by repo) if a function, file, endpoint, port, or repo is changed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target": {"type": "string"}, "depth": {"type": "integer", "default": 3}},
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "graphify_god_nodes",
+        "description": "Return the highest-degree architectural hub nodes ('god nodes') across the unified firm codebase graph.",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 20}}},
+    },
+    {
+        "name": "graphify_communities",
+        "description": "List detected Graphify subsystem communities (Leiden/Louvain clusters) or inspect all member nodes of a specific community ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"community_id": {"type": "string", "default": ""}, "limit": {"type": "integer", "default": 30}},
+        },
+    },
+    {
+        "name": "graphify_surprising_connections",
+        "description": "Surface Graphify's surprising cross-community / unexpected coupling connections across the firm codebase.",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 15}}},
+    },
+    {
+        "name": "graphify_import_cycles",
+        "description": "Detect circular import/dependency cycles in the unified Graphify graph.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _get_json(base: str, path: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    url = base + path
+    if params:
+        qs = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+        if qs:
+            url += "?" + qs
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "Remote-User": "mcp-agent"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "code_search":
+        return _get_json(SG_BASE, "/api/intel/search", {"q": args.get("query", ""), "limit": args.get("limit", 40)})
+    if name == "find_symbols":
+        return _get_json(SG_BASE, "/api/intel/symbols", {"q": args.get("query", ""), "repo": args.get("repo", ""), "kind": args.get("kind", ""), "limit": args.get("limit", 40)})
+    if name == "find_references":
+        return _get_json(SG_BASE, "/api/intel/refs", {"symbol": args.get("symbol", ""), "repo": args.get("repo", ""), "limit": args.get("limit", 60)})
+    if name == "correlate_entity":
+        return _get_json(SG_BASE, "/api/intel/correlate", {"target": args.get("target", "")})
+    if name == "dependency_graph":
+        return _get_json(SG_BASE, "/api/intel/graph")
+    # Graphify tools
+    if name == "graphify_stats":
+        return _get_json(GF_BASE, "/status")
+    if name == "graphify_query":
+        return _get_json(GF_BASE, "/query", {"q": args.get("question", ""), "mode": args.get("mode", "bfs"), "depth": args.get("depth", 2), "limit": args.get("limit", 30)})
+    if name == "graphify_explain_node":
+        return _get_json(GF_BASE, "/explain", {"target": args.get("target", "")})
+    if name == "graphify_neighbors":
+        return _get_json(GF_BASE, "/neighbors", {"node": args.get("node", ""), "limit": args.get("limit", 30)})
+    if name == "graphify_shortest_path":
+        return _get_json(GF_BASE, "/path", {"a": args.get("source", ""), "b": args.get("target", ""), "directed": str(bool(args.get("directed", False))).lower()})
+    if name == "graphify_affected":
+        return _get_json(GF_BASE, "/affected", {"target": args.get("target", ""), "depth": args.get("depth", 3)})
+    if name == "graphify_god_nodes":
+        return _get_json(GF_BASE, "/god_nodes", {"limit": args.get("limit", 20)})
+    if name == "graphify_communities":
+        return _get_json(GF_BASE, "/communities", {"id": args.get("community_id", ""), "limit": args.get("limit", 30)})
+    if name == "graphify_surprising_connections":
+        return _get_json(GF_BASE, "/surprising", {"limit": args.get("limit", 15)})
+    if name == "graphify_import_cycles":
+        return _get_json(GF_BASE, "/cycles")
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def _reply(msg_id: Any, result: Any = None, error: Dict[str, Any] | None = None) -> None:
+    payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        payload["error"] = error
+    else:
+        payload["result"] = result
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        msg_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+        if msg_id is None:
+            continue
+        try:
+            if method == "initialize":
+                _reply(msg_id, {
+                    "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "firm-code-intel", "version": "2.0.0"},
+                })
+            elif method == "ping":
+                _reply(msg_id, {})
+            elif method == "tools/list":
+                _reply(msg_id, {"tools": TOOLS})
+            elif method == "tools/call":
+                tname = params.get("name", "")
+                targs = params.get("arguments") or {}
+                try:
+                    data = _call_tool(tname, targs)
+                    text = json.dumps(data, ensure_ascii=False)
+                    if len(text) > 32000:
+                        text = text[:32000] + "\n...[truncated; narrow query or lower limit]"
+                    _reply(msg_id, {"content": [{"type": "text", "text": text}], "isError": False})
+                except urllib.error.HTTPError as he:
+                    body = he.read().decode("utf-8", errors="ignore")[:300]
+                    _reply(msg_id, {"content": [{"type": "text", "text": f"HTTP {he.code}: {body}"}], "isError": True})
+                except Exception as exc:
+                    _reply(msg_id, {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True})
+            elif method in ("resources/list", "prompts/list"):
+                _reply(msg_id, {"resources" if method.startswith("resources") else "prompts": []})
+            else:
+                _reply(msg_id, error={"code": -32601, "message": f"Method not found: {method}"})
+        except Exception as exc:
+            _reply(msg_id, error={"code": -32603, "message": str(exc)})
+
+
+if __name__ == "__main__":
+    main()

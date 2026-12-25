@@ -1,0 +1,14 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+users:
+  admin:
+    displayname: "Admin User"
+    password:<REDACTED>
+    email: "admin@rohan.run.place"
+    groups:
+      - admins
+  user:
+    displayname: "Homelab User"
+    password:<REDACTED>
+    email: "user@rohan.run.place"
+    groups:
+      - users

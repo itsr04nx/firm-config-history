@@ -1,0 +1,20 @@
+[Unit]
+Description=Homelab Firm Incident Viewer & Alert Explorer
+Requires=network.target
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/ubuntu/Workspace/incident-viewer
+Environment=INCIDENT_VIEWER_BIND=0.0.0.0
+Environment=INCIDENT_VIEWER_PORT=17176
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/incident-viewer/app.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

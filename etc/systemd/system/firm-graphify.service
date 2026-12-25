@@ -1,0 +1,18 @@
+[Unit]
+Description=Firm Graphify Knowledge Graph Query Server (graphifyy core)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Environment=FIRM_GRAPHIFY_HOST=127.0.0.1
+Environment=FIRM_GRAPHIFY_PORT=17179
+Environment=FIRM_GRAPHIFY_DIR=/var/lib/firm-graphify
+ExecStart=/opt/graphify-venv/bin/python /usr/local/bin/firm-graphify-server
+Restart=always
+RestartSec=3
+MemoryHigh=384M
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target

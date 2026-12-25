@@ -1,0 +1,434 @@
+#!/opt/graphify-venv/bin/python
+"""HTTP JSON query server backed directly by open-source Graphify (graphifyy 0.9.x)."""
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List
+
+import networkx as nx
+from networkx.readwrite import json_graph
+
+import graphify.analyze as g_analyze
+import graphify.affected as g_affected
+import graphify.serve as g_serve
+
+HOST = os.getenv("FIRM_GRAPHIFY_HOST", "127.0.0.1")
+PORT = int(os.getenv("FIRM_GRAPHIFY_PORT", "17179"))
+GRAPH_DIR = Path(os.getenv("FIRM_GRAPHIFY_DIR", "/var/lib/firm-graphify"))
+GRAPH_JSON = GRAPH_DIR / "graph.json"
+GRAPH_HTML = GRAPH_DIR / "graph.html"
+META_JSON = GRAPH_DIR / "meta.json"
+BUILD_SCRIPT = "/usr/local/bin/firm-graphify-build"
+
+
+class GraphStore:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._mtime = 0.0
+        self.G: nx.Graph = nx.Graph()
+        self.meta: Dict[str, Any] = {"ready": False}
+        self.comm_labels: Dict[str, str] = {}
+        self.rebuilding = False
+        self.reload(force=True)
+
+    def reload(self, force: bool = False) -> None:
+        with self._lock:
+            if not GRAPH_JSON.is_file():
+                self.meta = {"ready": False, "engine": "graphifyy", "error": "graph.json not built yet"}
+                return
+            mt = GRAPH_JSON.stat().st_mtime
+            if not force and mt == self._mtime and self.G.number_of_nodes() > 0:
+                return
+            data = json.loads(GRAPH_JSON.read_text())
+            self.comm_labels = data.get("community_labels") or {}
+            if "edges" in data and "links" not in data:
+                data["links"] = data.pop("edges")
+            try:
+                self.G = json_graph.node_link_graph(data, edges="links")
+            except TypeError:
+                self.G = json_graph.node_link_graph(data)
+            self._mtime = mt
+            self.meta = json.loads(META_JSON.read_text()) if META_JSON.is_file() else {}
+            self.meta["ready"] = True
+            self.meta["nodes"] = self.G.number_of_nodes()
+            self.meta["edges"] = self.G.number_of_edges()
+
+    def _resolve_nodes(self, query: str, limit: int = 8) -> List[str]:
+        raw = (query or "").strip()
+        if not raw:
+            return []
+        # Normalize common LLM-passed single-colon prefixes (repo:X -> repo::X, entity:X -> entity::X)
+        if raw.startswith("repo:") and not raw.startswith("repo::"):
+            cand = "repo::" + raw[5:].strip()
+            if cand in self.G.nodes:
+                return [cand]
+            raw = raw[5:].strip()
+        elif raw.startswith("entity:") and not raw.startswith("entity::"):
+            cand = "entity::" + raw[7:].strip()
+            if cand in self.G.nodes:
+                return [cand]
+            raw = raw[7:].strip()
+        if raw in self.G.nodes:
+            return [raw]
+        q = raw.lower()
+        terms = [t for t in q.replace("::", " ").replace("/", " ").replace("_", " ").split() if len(t) >= 2]
+        if not terms:
+            terms = [q]
+        scored = []
+        for nid, attrs in self.G.nodes(data=True):
+            lbl = str(attrs.get("label") or "").lower()
+            sf = str(attrs.get("source_file") or "").lower()
+            nl = str(nid).lower()
+            sr = str(attrs.get("source_repo") or "").lower()
+            sc = 0.0
+            if lbl == q or nl == q:
+                sc += 25.0
+            elif q in lbl:
+                sc += 12.0
+            elif q in nl:
+                sc += 8.0
+            for t in terms:
+                if t == lbl:
+                    sc += 8.0
+                elif t in lbl:
+                    sc += 4.0
+                elif t in sf or t in sr:
+                    sc += 1.5
+            if sc > 0:
+                scored.append((sc, self.G.degree(nid), nid))
+        scored.sort(key=lambda x: (-x[0], -x[1]))
+        return [x[2] for x in scored[:limit]]
+
+    def _node_dict(self, nid: str) -> Dict[str, Any]:
+        a = self.G.nodes.get(nid, {})
+        cid = a.get("community")
+        return {
+            "id": nid,
+            "label": a.get("label", nid),
+            "file_type": a.get("file_type", ""),
+            "source_repo": a.get("source_repo", ""),
+            "source_file": a.get("source_file", ""),
+            "source_location": a.get("source_location", ""),
+            "community": cid,
+            "community_label": a.get("community_label") or self.comm_labels.get(str(cid), ""),
+            "degree": self.G.degree(nid),
+        }
+
+    def status(self) -> Dict[str, Any]:
+        self.reload()
+        d = dict(self.meta)
+        d["rebuilding"] = self.rebuilding
+        d["version"] = importlib.metadata.version("graphifyy")
+        return d
+
+    def query(self, q: str, mode: str = "bfs", depth: int = 2, limit: int = 35) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        seeds = self._resolve_nodes(q, limit=6)
+        if not seeds:
+            return {"query": q, "mode": mode, "seeds": [], "nodes": [], "edges": [], "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        depth = max(1, min(4, int(depth or 2)))
+        limit = max(5, min(120, int(limit or 35)))
+        if mode == "dfs" and hasattr(g_serve, "_dfs"):
+            visited, edges = g_serve._dfs(self.G, seeds[:2], depth)
+        elif hasattr(g_serve, "_bfs"):
+            visited, edges = g_serve._bfs(self.G, seeds[:3], depth)
+        else:
+            visited = set(seeds)
+            frontier = list(seeds)
+            edges = []
+            for _ in range(depth):
+                nxt = []
+                for u in frontier:
+                    for v in self.G.neighbors(u):
+                        edges.append((u, v))
+                        if v not in visited:
+                            visited.add(v)
+                            nxt.append(v)
+                frontier = nxt[:80]
+        # Rank visited nodes by seed membership + degree
+        seed_set = set(seeds)
+        ranked = sorted(visited, key=lambda n: (0 if n in seed_set else 1, -self.G.degree(n)))[:limit]
+        keep = set(ranked)
+        edge_out = []
+        seen_e = set()
+        for e in edges:
+            u, v = e[0], e[1]
+            if u in keep and v in keep and (u, v) not in seen_e:
+                seen_e.add((u, v))
+                ed = self.G.get_edge_data(u, v) or {}
+                if isinstance(ed, dict) and 0 in ed:
+                    ed = ed[0]
+                edge_out.append({"source": u, "target": v, "relation": ed.get("relation", ""), "confidence": ed.get("confidence", "")})
+                if len(edge_out) >= limit * 2:
+                    break
+        return {
+            "query": q,
+            "mode": mode,
+            "depth": depth,
+            "seeds": [self._node_dict(n) for n in seeds],
+            "nodes": [self._node_dict(n) for n in ranked],
+            "edges": edge_out,
+            "total_visited": len(visited),
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def explain(self, target: str) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        matches = self._resolve_nodes(target, limit=5)
+        if not matches:
+            return {"target": target, "found": False, "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        nid = matches[0]
+        nd = self._node_dict(nid)
+        nbrs = []
+        for v in self.G.neighbors(nid):
+            ed = self.G.get_edge_data(nid, v) or {}
+            if isinstance(ed, dict) and 0 in ed:
+                ed = ed[0]
+            nbrs.append({"node": self._node_dict(v), "relation": ed.get("relation", ""), "confidence": ed.get("confidence", "")})
+        nbrs.sort(key=lambda x: -x["node"]["degree"])
+        return {
+            "target": target,
+            "found": True,
+            "node": nd,
+            "alternates": [self._node_dict(m) for m in matches[1:]],
+            "neighbors": nbrs[:35],
+            "total_neighbors": len(nbrs),
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def neighbors(self, target: str, limit: int = 35) -> Dict[str, Any]:
+        ex = self.explain(target)
+        ex["neighbors"] = (ex.get("neighbors") or [])[:max(1, min(100, int(limit or 35)))]
+        return ex
+
+    def shortest_path(self, a: str, b: str, directed: bool = False) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        sa = self._resolve_nodes(a, limit=1)
+        sb = self._resolve_nodes(b, limit=1)
+        if not sa or not sb:
+            return {"a": a, "b": b, "found": False, "error": "Could not resolve one or both nodes", "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        u, v = sa[0], sb[0]
+        H = self.G if (directed and self.G.is_directed()) else (self.G.to_undirected() if self.G.is_directed() else self.G)
+        try:
+            path = nx.shortest_path(H, source=u, target=v)
+        except nx.NetworkXNoPath:
+            return {"a": a, "b": b, "found": False, "error": "No path between nodes", "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        hops = []
+        for i in range(len(path) - 1):
+            ed = H.get_edge_data(path[i], path[i + 1]) or {}
+            if isinstance(ed, dict) and 0 in ed:
+                ed = ed[0]
+            hops.append({"from": path[i], "to": path[i + 1], "relation": ed.get("relation", "")})
+        return {
+            "a": a, "b": b, "found": True,
+            "length": len(path) - 1,
+            "nodes": [self._node_dict(n) for n in path],
+            "hops": hops,
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def affected(self, target: str, depth: int = 3) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        depth = max(1, min(5, int(depth or 3)))
+        seeds = self._resolve_nodes(target, limit=3)
+        if not seeds:
+            return {"target": target, "found": False, "affected": [], "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        # Use Graphify's native affected_nodes if compatible, else BFS blast radius
+        hits = []
+        try:
+            res = g_affected.affected_nodes(self.G, seeds[0], max_depth=depth)
+            for h in res[:60]:
+                if isinstance(h, str):
+                    hits.append({"depth": 1, "node": self._node_dict(h)})
+                elif hasattr(h, "node_id"):
+                    hits.append({"depth": getattr(h, "depth", 1), "relation": getattr(h, "relation", ""), "node": self._node_dict(h.node_id)})
+        except Exception:
+            seen = {seeds[0]: 0}
+            frontier = [seeds[0]]
+            for d in range(1, depth + 1):
+                nxt = []
+                for u in frontier:
+                    for v in self.G.neighbors(u):
+                        if v not in seen:
+                            seen[v] = d
+                            nxt.append(v)
+                            hits.append({"depth": d, "node": self._node_dict(v)})
+                            if len(hits) >= 60:
+                                break
+                    if len(hits) >= 60:
+                        break
+                frontier = nxt
+        by_repo: Dict[str, int] = {}
+        for h in hits:
+            sr = h["node"].get("source_repo") or "cross-repo"
+            by_repo[sr] = by_repo.get(sr, 0) + 1
+        return {
+            "target": target, "found": True,
+            "seed": self._node_dict(seeds[0]),
+            "depth": depth,
+            "blast_radius_by_repo": dict(sorted(by_repo.items(), key=lambda x: -x[1])),
+            "affected": hits[:60],
+            "total_affected": len(hits),
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def god_nodes(self, limit: int = 20) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        limit = max(1, min(60, int(limit or 20)))
+        items = []
+        try:
+            raw = g_analyze.god_nodes(self.G, top_n=limit)
+            for item in raw:
+                if isinstance(item, dict):
+                    nid = item.get("id") or item.get("node") or ""
+                    nd = self._node_dict(nid) if nid in self.G.nodes else item
+                    nd["degree"] = item.get("edges", item.get("degree", nd.get("degree", 0)))
+                    items.append(nd)
+                elif isinstance(item, (list, tuple)) and item:
+                    items.append(self._node_dict(str(item[0])))
+        except Exception:
+            for nid, deg in sorted(self.G.degree(), key=lambda x: -x[1])[:limit]:
+                items.append(self._node_dict(nid))
+        return {"god_nodes": items[:limit], "count": len(items[:limit]), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def communities(self, cid: str = "", limit: int = 40) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        grouped: Dict[str, List[str]] = {}
+        for nid, attrs in self.G.nodes(data=True):
+            c = attrs.get("community")
+            if c is None:
+                continue
+            grouped.setdefault(str(c), []).append(nid)
+        if cid:
+            members = grouped.get(str(cid), [])
+            members.sort(key=lambda n: -self.G.degree(n))
+            return {
+                "community_id": cid,
+                "label": self.comm_labels.get(str(cid), f"Community {cid}"),
+                "size": len(members),
+                "members": [self._node_dict(m) for m in members[:max(1, min(100, int(limit or 40)))]],
+                "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+        summary = []
+        for k, members in sorted(grouped.items(), key=lambda x: -len(x[1]))[:limit]:
+            repos = sorted({str(self.G.nodes[m].get("source_repo") or "") for m in members if self.G.nodes[m].get("source_repo")})
+            summary.append({
+                "id": k,
+                "label": self.comm_labels.get(k, f"Community {k}"),
+                "size": len(members),
+                "repos": repos[:8],
+            })
+        return {"communities": summary, "total": len(grouped), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def surprising(self, limit: int = 15) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        items = []
+        try:
+            raw = g_analyze.surprising_connections(self.G, top_n=max(1, min(40, int(limit or 15))))
+            for x in raw:
+                items.append(x if isinstance(x, dict) else {"summary": str(x)})
+        except Exception as exc:
+            return {"connections": [], "error": str(exc), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        return {"connections": items, "count": len(items), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def cycles(self) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        self.reload()
+        try:
+            cyc = g_analyze.find_import_cycles(self.G)
+            return {"cycles": [list(c) for c in cyc[:30]], "count": len(cyc), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        except Exception as exc:
+            return {"cycles": [], "count": 0, "error": str(exc), "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def rebuild(self) -> Dict[str, Any]:
+        if self.rebuilding:
+            return {"ok": True, "status": "already_rebuilding"}
+        self.rebuilding = True
+        try:
+            r = subprocess.run([BUILD_SCRIPT], capture_output=True, text=True, timeout=300)
+            self.reload(force=True)
+            return {"ok": r.returncode == 0, "meta": self.status(), "stderr": r.stderr[-400:] if r.returncode != 0 else ""}
+        finally:
+            self.rebuilding = False
+
+
+STORE = GraphStore()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, obj: Any) -> None:
+        self._send(code, json.dumps(obj, default=str).encode("utf-8"))
+
+    def do_GET(self) -> None:
+        p = urllib.parse.urlparse(self.path)
+        path = p.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(p.query)
+        g = lambda k, d="": (qs.get(k) or [d])[0]
+
+        if path in ("/status", "/health"):
+            return self._json(200, STORE.status())
+        if path == "/query":
+            return self._json(200, STORE.query(g("q"), mode=g("mode", "bfs"), depth=int(g("depth", "2") or 2), limit=int(g("limit", "35") or 35)))
+        if path in ("/node", "/explain"):
+            return self._json(200, STORE.explain(g("q") or g("target") or g("node")))
+        if path == "/neighbors":
+            return self._json(200, STORE.neighbors(g("node") or g("q") or g("target"), limit=int(g("limit", "35") or 35)))
+        if path == "/path":
+            return self._json(200, STORE.shortest_path(g("a"), g("b"), directed=g("directed", "false").lower() in ("1", "true", "yes")))
+        if path == "/affected":
+            return self._json(200, STORE.affected(g("target") or g("q"), depth=int(g("depth", "3") or 3)))
+        if path == "/god_nodes":
+            return self._json(200, STORE.god_nodes(limit=int(g("limit", "20") or 20)))
+        if path == "/communities":
+            return self._json(200, STORE.communities(cid=g("id"), limit=int(g("limit", "40") or 40)))
+        if path == "/surprising":
+            return self._json(200, STORE.surprising(limit=int(g("limit", "15") or 15)))
+        if path == "/cycles":
+            return self._json(200, STORE.cycles())
+        if path == "/html":
+            if GRAPH_HTML.is_file():
+                return self._send(200, GRAPH_HTML.read_bytes(), "text/html; charset=utf-8")
+            return self._send(404, b"Graph HTML not generated yet", "text/plain")
+        return self._json(404, {"error": f"Unknown graphify endpoint: {path}"})
+
+    def do_POST(self) -> None:
+        if self.path.rstrip("/") == "/rebuild":
+            return self._json(200, STORE.rebuild())
+        return self._json(404, {"error": "Not found"})
+
+
+def main() -> None:
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"firm-graphify-server listening on {HOST}:{PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

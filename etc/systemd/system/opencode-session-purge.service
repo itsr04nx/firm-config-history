@@ -1,0 +1,9 @@
+[Unit]
+Description=Purge OpenCode sessions archived more than 10 days ago
+After=network-online.target opencode.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n /run/lock/opencode-session-purge.lock /usr/local/bin/opencode-session-purge
+Nice=10

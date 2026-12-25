@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Firm AI Agent email CLI: inspect inbox, read attachments, reply in-thread, and send mail."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+import firm_mail_lib as fml  # noqa: E402
+
+
+def cmd_whoami(cfg, agent, args):
+    out = {
+        "agent_id": agent["id"],
+        "name": agent["name"],
+        "role": agent.get("role"),
+        "title": agent.get("title"),
+        "email": agent["_mailbox"],
+    }
+    print(json.dumps(out, indent=2))
+
+
+def cmd_inbox(cfg, agent, args):
+    imap = fml.imap_connect(cfg, agent["_mailbox"])
+    try:
+        folder = args.folder or "INBOX"
+        st, _ = imap.select(folder, readonly=True)
+        if st != "OK":
+            raise RuntimeError(f"Cannot select folder {folder}")
+        crit = "UNSEEN" if args.unread else "ALL"
+        st, data = imap.uid("search", None, crit)
+        uids = (data[0] or b"").decode().split()
+        uids = uids[-args.limit:]
+        items = []
+        for uid in reversed(uids):
+            st, msg_data = imap.uid("fetch", uid, "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])")
+            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            parsed = fml.parse_email_message(msg_data[0][1])
+            flags_raw = msg_data[0][0].decode("utf-8", errors="ignore")
+            items.append({
+                "uid": uid,
+                "seen": "\\Seen" in flags_raw,
+                "from": parsed["from_raw"],
+                "to": parsed["to"],
+                "subject": parsed["subject"],
+                "date": parsed["date"],
+                "message_id": parsed["message_id"],
+            })
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            if not items:
+                print(f"({folder}: empty)")
+            for it in items:
+                mark = " " if it["seen"] else "*"
+                print(f"{mark} UID={it['uid']} | {it['date']} | From: {it['from']} | Subject: {it['subject']}")
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+def cmd_read(cfg, agent, args):
+    imap = fml.imap_connect(cfg, agent["_mailbox"])
+    try:
+        folder = args.folder or "INBOX"
+        imap.select(folder, readonly=True)
+        st, msg_data = imap.uid("fetch", str(args.uid), "(RFC822)")
+        if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+            raise RuntimeError(f"Message UID {args.uid} not found in {folder}")
+        save_dir = args.save_attachments
+        if not save_dir:
+            save_dir = os.path.join(cfg["attachments_dir"], agent.get("urlKey") or agent["id"][:8], f"uid_{args.uid}")
+        parsed = fml.parse_email_message(msg_data[0][1], save_dir=save_dir)
+        parsed["uid"] = str(args.uid)
+        if args.json:
+            print(json.dumps(parsed, indent=2))
+        else:
+            print(f"UID: {parsed['uid']}")
+            print(f"From: {parsed['from_raw']}")
+            print(f"To: {', '.join(parsed['to'])}")
+            if parsed["cc"]:
+                print(f"Cc: {', '.join(parsed['cc'])}")
+            print(f"Date: {parsed['date']}")
+            print(f"Subject: {parsed['subject']}")
+            print(f"Message-ID: {parsed['message_id']}")
+            if parsed["attachments"]:
+                print("Attachments:")
+                for att in parsed["attachments"]:
+                    print(f"  - {att['filename']} ({att['content_type']}, {att['size']} bytes) -> {att['path']}")
+            print("-" * 60)
+            print(parsed["body"])
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+def cmd_search(cfg, agent, args):
+    imap = fml.imap_connect(cfg, agent["_mailbox"])
+    try:
+        folder = args.folder or "INBOX"
+        imap.select(folder, readonly=True)
+        q = args.query.replace('"', "")
+        st, data = imap.uid("search", None, f'(OR SUBJECT "{q}" BODY "{q}")')
+        uids = (data[0] or b"").decode().split()[-args.limit:]
+        for uid in reversed(uids):
+            st, md = imap.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            if st == "OK" and md and isinstance(md[0], tuple):
+                p = fml.parse_email_message(md[0][1])
+                print(f"UID={uid} | {p['date']} | From: {p['from_raw']} | Subject: {p['subject']}")
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+def _read_body_arg(args) -> str:
+    if getattr(args, "body_file", None):
+        if args.body_file == "-":
+            return sys.stdin.read()
+        return open(args.body_file, "r", encoding="utf-8").read()
+    if args.body is not None:
+        return args.body
+    raise RuntimeError("Provide --body or --body-file.")
+
+
+def _resolve_issue_tuple(cfg, issue_hint: str):
+    if not issue_hint:
+        return None, None
+    conn = fml.open_bridge_db(cfg)
+    row = conn.execute(
+        "SELECT issue_id, issue_identifier FROM thread_map WHERE issue_id=? OR issue_identifier=? LIMIT 1",
+        (issue_hint, issue_hint),
+    ).fetchone()
+    conn.close()
+    if row:
+        return row["issue_id"], row["issue_identifier"]
+    return issue_hint, issue_hint
+
+
+def cmd_send(cfg, agent, args):
+    body = _read_body_arg(args)
+    issue_id, issue_ident = _resolve_issue_tuple(cfg, args.issue or os.environ.get("PAPERCLIP_TASK_ID") or "")
+    res = fml.send_and_record_email(
+        cfg,
+        agent,
+        to_addrs=args.to,
+        cc_addrs=args.cc,
+        subject=args.subject,
+        body=body,
+        attach_paths=args.attach,
+        is_html=args.html,
+        issue_id=issue_id,
+        issue_identifier=issue_ident,
+    )
+    print(json.dumps(res, indent=2))
+
+
+def cmd_reply(cfg, agent, args):
+    body = _read_body_arg(args)
+    imap = fml.imap_connect(cfg, agent["_mailbox"])
+    try:
+        imap.select("INBOX", readonly=True)
+        st, msg_data = imap.uid("fetch", str(args.uid), "(RFC822)")
+        if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+            raise RuntimeError(f"Original message UID {args.uid} not found in INBOX")
+        orig = fml.parse_email_message(msg_data[0][1])
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+    to_addrs = [orig["reply_to"] or orig["from_addr"]]
+    cc_addrs = []
+    if args.reply_all:
+        self_addr = agent["_mailbox"].lower()
+        for a in orig["to"] + orig["cc"]:
+            if a and a.lower() != self_addr and a.lower() not in [x.lower() for x in to_addrs]:
+                cc_addrs.append(a)
+    if args.cc:
+        cc_addrs.extend(args.cc)
+
+    subj = orig["subject"]
+    if not subj.lower().startswith("re:"):
+        subj = f"Re: {subj}"
+
+    refs = list(orig["references"] or [])
+    if orig["message_id"] and orig["message_id"] not in refs:
+        refs.append(orig["message_id"])
+
+    issue_id, issue_ident = None, None
+    conn = fml.open_bridge_db(cfg)
+    row = conn.execute(
+        "SELECT issue_id, issue_identifier FROM thread_map WHERE message_id=? LIMIT 1",
+        (orig["message_id"],),
+    ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT issue_id, issue_identifier FROM processed_messages WHERE mailbox=? AND (uid=? OR message_id=?) LIMIT 1",
+            (agent["_mailbox"], str(args.uid), orig["message_id"]),
+        ).fetchone()
+    conn.close()
+    if row:
+        issue_id, issue_ident = row["issue_id"], row["issue_identifier"]
+    elif os.environ.get("PAPERCLIP_TASK_ID"):
+        issue_id = os.environ["PAPERCLIP_TASK_ID"]
+
+    res = fml.send_and_record_email(
+        cfg,
+        agent,
+        to_addrs=to_addrs,
+        cc_addrs=cc_addrs,
+        subject=subj,
+        body=body,
+        attach_paths=args.attach,
+        in_reply_to=orig["message_id"],
+        references=refs,
+        is_html=args.html,
+        issue_id=issue_id,
+        issue_identifier=issue_ident,
+    )
+    print(json.dumps(res, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="firm-mail", description="Firm AI Agent corporate email CLI (@rohan.run.place)")
+    p.add_argument("--as", dest="as_agent", help="Agent identity (email, urlKey, name, or UUID; defaults to $PAPERCLIP_AGENT_ID)")
+    p.add_argument("--config", default=fml.DEFAULT_CONFIG_PATH)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("whoami")
+
+    pi = sub.add_parser("inbox")
+    pi.add_argument("--unread", action="store_true")
+    pi.add_argument("--folder", default="INBOX")
+    pi.add_argument("--limit", type=int, default=20)
+    pi.add_argument("--json", action="store_true")
+
+    pr = sub.add_parser("read")
+    pr.add_argument("uid")
+    pr.add_argument("--folder", default="INBOX")
+    pr.add_argument("--save-attachments", default="")
+    pr.add_argument("--json", action="store_true")
+
+    ps = sub.add_parser("search")
+    ps.add_argument("query")
+    ps.add_argument("--folder", default="INBOX")
+    ps.add_argument("--limit", type=int, default=20)
+
+    psend = sub.add_parser("send")
+    psend.add_argument("--to", action="append", required=True)
+    psend.add_argument("--cc", action="append", default=[])
+    psend.add_argument("--subject", required=True)
+    psend.add_argument("--body", default=None)
+    psend.add_argument("--body-file", default=None)
+    psend.add_argument("--attach", action="append", default=[])
+    psend.add_argument("--html", action="store_true")
+    psend.add_argument("--issue", default="")
+
+    prep = sub.add_parser("reply")
+    prep.add_argument("uid")
+    prep.add_argument("--cc", action="append", default=[])
+    prep.add_argument("--body", default=None)
+    prep.add_argument("--body-file", default=None)
+    prep.add_argument("--attach", action="append", default=[])
+    prep.add_argument("--reply-all", action="store_true")
+    prep.add_argument("--html", action="store_true")
+
+    args = p.parse_args()
+    if not os.access(args.config, os.R_OK):
+        import getpass
+        caller = getpass.getuser()
+        host_map = {
+            "admin": "admin@rohan.run.place",
+            "ubuntu": "admin@rohan.run.place",
+            "opc": "admin@rohan.run.place",
+            "rohan": "rohan@rohan.run.place",
+        }
+        addr = host_map.get(caller, f"{caller}@rohan.run.place")
+        if args.cmd == "whoami":
+            print(json.dumps({"user": caller, "email": addr, "mode": "host-send-only"}, indent=2))
+            return
+        if args.cmd == "send" and not args.as_agent:
+            os.execvp("sudo", ["sudo", "-n", "/usr/local/sbin/firm-mail-host-send", *sys.argv[1:]])
+        print(
+            f"ERROR: User '{caller}' has host send-only access via 'firm-mail send'. "
+            "Inbox/read/reply require Paperclip agent runtime (group paperclip) or https://webmail.rohan.run.place.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    cfg = fml.load_config(args.config)
+    agent = fml.resolve_agent_identity(cfg, args.as_agent)
+
+    dispatch = {
+        "whoami": cmd_whoami,
+        "inbox": cmd_inbox,
+        "read": cmd_read,
+        "search": cmd_search,
+        "send": cmd_send,
+        "reply": cmd_reply,
+    }
+    dispatch[args.cmd](cfg, agent, args)
+
+
+if __name__ == "__main__":
+    main()

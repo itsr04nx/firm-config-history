@@ -1,0 +1,108 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME="${HOME:-/home/paperclip}"
+export FIRM_AI_KEY="${FIRM_AI_KEY:-<REDACTED_FIRM_KEY>}"
+
+if [ -z "${XDG_DATA_HOME:-}" ] || [ ! -d "${XDG_DATA_HOME}" ] || [[ "${XDG_DATA_HOME}" == /paperclip* ]]; then
+  export XDG_DATA_HOME="${HOME}/.local/share"
+fi
+
+if [ -z "${XDG_CONFIG_HOME:-}" ] || [ ! -d "${XDG_CONFIG_HOME}" ] || [[ "${XDG_CONFIG_HOME}" == /paperclip* ]] || [[ "${XDG_CONFIG_HOME}" == /tmp/paperclip-* ]]; then
+  export XDG_CONFIG_HOME="${HOME}/.config"
+fi
+
+cfg_file="${XDG_CONFIG_HOME}/opencode/opencode.json"
+if [ -f "$cfg_file" ]; then
+  python3 - "$cfg_file" <<'PY' 2>/dev/null || true
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+changed = False
+if isinstance(d.get("provider"), dict) and "firm-gateway" in d["provider"]:
+    del d["provider"]["firm-gateway"]
+    if not d["provider"]:
+        del d["provider"]
+    changed = True
+fg = (d.get("providers") or {}).get("firm-gateway") or {}
+if not fg.get("package"):
+    d.setdefault("providers", {})["firm-gateway"] = {
+        "name": "Firm AI Gateway",
+        "package": "aisdk:@ai-sdk/openai-compatible",
+        "settings": {"baseURL": "http://100.100.224.19:4000/v1", "apiKey": "<redacted>"},
+        "models": {
+            "firm/auto": {"name": "Firm Auto"},
+            "firm/coding": {"name": "Firm Coding"},
+            "firm/fast": {"name": "Firm Fast"},
+            "firm/reasoning": {"name": "Firm Reasoning"},
+            "firm/vision": {"name": "Firm Vision"},
+        },
+    }
+    changed = True
+if changed:
+    with open(p, "w") as f:
+        json.dump(d, f, indent=2)
+PY
+fi
+
+if [ -z "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+  export OPENCODE_CONFIG_CONTENT='{"permission":"allow"}'
+fi
+
+args=()
+dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir)   dir="${2:-}"; shift 2 ;;
+    --dir=*) dir="${1#--dir=}"; shift ;;
+    *)       args+=("$1"); shift ;;
+  esac
+done
+
+if [ -n "$dir" ] && [ -d "$dir" ]; then
+  cd "$dir"
+fi
+export PWD="$(pwd)"
+
+# --- a1 atomic concurrency gate (max 4 concurrent Paperclip/OpenCode runs on 2-vCPU a1) ---
+# Uses an inherited FD lock so there is zero race window and no orphaned flock process.
+# Also exits immediately if parent SSH dies (PPID==1) or max wait (PAPERCLIP_GATE_WAIT_SEC, default 420s) expires,
+# preventing orphaned waiters from deadlocking the host.
+if [ "${args[0]:-}" = "run" ] && [ "${PAPERCLIP_GATE_BYPASS:-0}" != "1" ]; then
+  gate_dir="${HOME:-/home/paperclip}/.paperclip-run-gate"
+  gate_max_wait="${PAPERCLIP_GATE_WAIT_SEC:-600}"
+  gate_start=$(date +%s)
+  if mkdir -p "$gate_dir" 2>/dev/null; then
+    acquired=0
+    while [ "$acquired" -eq 0 ]; do
+      if [ "$PPID" -eq 1 ]; then
+        echo "[opencode-paperclip] Parent SSH disconnected while waiting for gate slot; exiting." >&2
+        exit 130
+      fi
+      for i in 0 1 2 3; do
+        exec 9>"$gate_dir/slot$i.lock"
+        if flock -n 9; then
+          acquired=1
+          break
+        fi
+        exec 9>&-
+      done
+      if [ "$acquired" -eq 0 ]; then
+        now_ts=$(date +%s)
+        if [ $((now_ts - gate_start)) -ge "$gate_max_wait" ]; then
+          echo "[opencode-paperclip] Timed out waiting ${gate_max_wait}s for concurrency gate slot." >&2
+          exit 75
+        fi
+        sleep 3
+      fi
+    done
+  fi
+fi
+
+# Attach to the persistent systemd OpenCode v2.4.4 daemon (~3x faster than --standalone: 2.95s vs 10.37s).
+# Env vars and PWD propagate per-run; fall back to --standalone only if the daemon is down.
+if systemctl is-active --quiet opencode-paperclip-serve.service 2>/dev/null; then
+  exec /opt/opencode/bin/opencode "${args[@]}"
+fi
+exec /opt/opencode/bin/opencode --standalone "${args[@]}"

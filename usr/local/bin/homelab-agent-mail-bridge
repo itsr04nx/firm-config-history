@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Daemon bridging internal @rohan.run.place Dovecot agent inboxes <-> Paperclip tasks.
+
+Includes strict anti-loop protections:
+- Ignores distribution-list / broadcast deliveries (`it-alerts@`) when sent by an agent.
+- Ignores automated incident status bulletins (`[RESOLVED]`, `[SEV-x] Incident ...`) as new tasks.
+- Enforces thread hop limit (MAX_AGENT_THREAD_HOPS = 3) AND global agent-to-agent
+  normalized-subject/incident rate limits (max 3/topic per 6h, max 8/pair per 1h).
+- Agent replies onto already `done`/`cancelled` issues record a comment only without
+  re-opening the issue or waking the assignee again.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import time
+import uuid
+
+sys.path.insert(0, "/usr/local/lib")
+import firm_mail_lib as fml  # noqa: E402
+
+IGNORE_SENDERS = {"onboarding@rohan.run.place", "mailer-daemon@rohan.run.place", "postmaster@rohan.run.place"}
+DISTRIBUTION_LISTS = {"it-alerts@rohan.run.place"}
+AGENT_ALIASES = {
+    "it@rohan.run.place": {"it@rohan.run.place", "it-agent@rohan.run.place", "michael@rohan.run.place", "michael-o-connor@rohan.run.place"},
+    "ceo@rohan.run.place": {"ceo@rohan.run.place", "elizabeth@rohan.run.place", "elizabeth-sinclair@rohan.run.place"},
+    "hr@rohan.run.place": {"hr@rohan.run.place", "jennifer@rohan.run.place", "jennifer-walters@rohan.run.place"},
+}
+
+ISSUE_REF_RE = re.compile(r"\b(ROH-\d+)\b", re.IGNORECASE)
+INC_REF_RE = re.compile(r"\b(INC-\d{4}-\d{2}-\d{2}-\d+)\b", re.IGNORECASE)
+# Project QuietOps (QUIETOPS-2026-12): single alert intake & no new agent-to-agent email tasks
+MONITOR_ALERT_SUBJ_RE = re.compile(
+    r"^\s*(?:re:\s*|fwd?:\s*)*(?:warning,|critical,|clear,|\[alert\]|\[netdata\]|\[\s*(?:\U0001f534|\u2705)?\s*(?:down|up)\])",
+    re.IGNORECASE,
+)
+BULLETIN_SUBJ_RE = re.compile(
+    r"^\s*(?:re:\s*|fwd?:\s*)*(\[resolved\]|\[sev-\d[^\]]*\]\s*incident\s+(?:acknowledged|update)|incident\s+(?:acknowledged|update|resolved))",
+    re.IGNORECASE,
+)
+
+MAX_AGENT_THREAD_HOPS = 3
+MAX_AGENT_TOPIC_6H = 3
+MAX_AGENT_PAIR_1H = 8
+
+
+def _ensure_extra_tables(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_pair_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            topic_key TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _normalize_topic_key(subj: str) -> str:
+    m_inc = INC_REF_RE.search(subj or "")
+    if m_inc:
+        return m_inc.group(1).upper()
+    m_roh = ISSUE_REF_RE.search(subj or "")
+    if m_roh:
+        return m_roh.group(1).upper()
+    s = (subj or "").lower().strip()
+    s = re.sub(r"^(?:re|fwd?)\s*:\s*", "", s)
+    s = re.sub(r"\[[^\]]{1,40}\]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:90] or "no-subject"
+
+
+def _agent_pair_over_limit(conn, sender: str, mailbox: str, topic_key: str) -> Optional[str]:
+    now = time.time()
+    c_topic = conn.execute(
+        "SELECT COUNT(*) FROM agent_pair_events WHERE sender=? AND recipient=? AND topic_key=? AND created_at >= ?",
+        (sender, mailbox, topic_key, now - 6 * 3600),
+    ).fetchone()[0]
+    if c_topic >= MAX_AGENT_TOPIC_6H:
+        return f"topic-6h-cap ({c_topic}/{MAX_AGENT_TOPIC_6H} on {topic_key})"
+    c_hour = conn.execute(
+        "SELECT COUNT(*) FROM agent_pair_events WHERE sender=? AND recipient=? AND created_at >= ?",
+        (sender, mailbox, now - 3600),
+    ).fetchone()[0]
+    if c_hour >= MAX_AGENT_PAIR_1H:
+        return f"pair-1h-cap ({c_hour}/{MAX_AGENT_PAIR_1H})"
+    return None
+
+
+def _record_agent_pair_event(conn, sender: str, mailbox: str, topic_key: str) -> None:
+    conn.execute(
+        "INSERT INTO agent_pair_events (sender, recipient, topic_key, created_at) VALUES (?,?,?,?)",
+        (sender, mailbox, topic_key, time.time()),
+    )
+
+
+def _lookup_thread_issue(cfg, conn, parsed, agent):
+    """Find an existing Paperclip issue matching In-Reply-To / References / [ROH-N]."""
+    refs = []
+    if parsed["in_reply_to"]:
+        refs.append(parsed["in_reply_to"])
+    refs.extend(reversed(parsed["references"]))
+    for mid in refs:
+        row = conn.execute(
+            "SELECT issue_id, issue_identifier, agent_hops FROM thread_map WHERE message_id=? LIMIT 1",
+            (mid,),
+        ).fetchone()
+        if row:
+            return dict(row)
+
+    m = ISSUE_REF_RE.search(parsed["subject"] or "")
+    if m:
+        ident = m.group(1).upper()
+        row = conn.execute(
+            "SELECT issue_id, issue_identifier, agent_hops FROM thread_map WHERE issue_identifier=? ORDER BY updated_at DESC LIMIT 1",
+            (ident,),
+        ).fetchone()
+        if row:
+            return dict(row)
+        try:
+            issues = fml.paperclip_api(cfg, "GET", f"/api/companies/{cfg['company_id']}/issues")
+            for iss in issues:
+                if (iss.get("identifier") or "").upper() == ident:
+                    return {"issue_id": iss["id"], "issue_identifier": ident, "agent_hops": 0}
+        except Exception:
+            pass
+    return None
+
+
+def _format_email_markdown(parsed, uid: str, mailbox: str, is_reply: bool = False) -> str:
+    lines = [
+        f"**{'Email Reply Received' if is_reply else 'Inbound Corporate Email Task'}** (`{mailbox}`)",
+        f"- **From**: {parsed['from_raw']}",
+        f"- **To**: {', '.join(parsed['to'])}",
+    ]
+    if parsed["cc"]:
+        lines.append(f"- **Cc**: {', '.join(parsed['cc'])}")
+    lines.extend([
+        f"- **Subject**: {parsed['subject']}",
+        f"- **Date**: {parsed['date']}",
+        f"- **Message-ID**: `{parsed['message_id']}`",
+        f"- **IMAP UID**: `{uid}`",
+    ])
+    if parsed["attachments"]:
+        lines.append("- **Saved Attachments** (readable directly on disk):")
+        for att in parsed["attachments"]:
+            lines.append(f"  - `{att['filename']}` ({att['content_type']}, {att['size']} bytes) -> `{att['path']}`")
+    lines.extend([
+        "",
+        "---",
+        parsed["body"] or "_(Empty body)_",
+        "---",
+        "",
+        "To reply back in this email thread (preserving subject & `In-Reply-To`), run:",
+        f"`firm-mail reply {uid} --body \"...\"` (add `--attach /path/to/file` if needed).",
+    ])
+    return "\n".join(lines)
+
+
+def _mark_ignored(conn, imap, mailbox: str, msg_id: str, uid: str, direction: str, subject: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO processed_messages (mailbox, message_id, uid, direction, subject, created_at) VALUES (?,?,?,?,?,?)",
+        (mailbox, msg_id, uid, direction, subject[:240], time.time()),
+    )
+    conn.commit()
+    imap.uid("store", uid, "+FLAGS", r"(\Seen)")
+
+
+def process_mailbox(cfg, agent, conn, known_agent_mailboxes: set) -> int:
+    mailbox = (agent["_mailbox"] or "").lower()
+    if not mailbox:
+        return 0
+    slug = agent.get("urlKey") or agent["id"][:8]
+    cid = cfg["company_id"]
+    created_or_updated = 0
+    direct_aliases = AGENT_ALIASES.get(mailbox, {mailbox})
+
+    imap = fml.imap_connect(cfg, mailbox)
+    try:
+        st, _ = imap.select("INBOX")
+        if st != "OK":
+            return 0
+        st, data = imap.uid("search", None, "UNSEEN")
+        if st != "OK":
+            return 0
+        uids = [u.decode() for u in (data[0] or b"").split() if u]
+        for uid in uids:
+            st, msg_data = imap.uid("fetch", uid, "(RFC822)")
+            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            raw_bytes = msg_data[0][1]
+            peek = fml.parse_email_message(raw_bytes, save_dir=None)
+            msg_id = peek["message_id"] or f"<uid-{uid}-{uuid.uuid4().hex[:8]}@local>"
+
+            if conn.execute(
+                "SELECT 1 FROM processed_messages WHERE mailbox=? AND message_id=?",
+                (mailbox, msg_id),
+            ).fetchone():
+                imap.uid("store", uid, "+FLAGS", r"(\Seen)")
+                continue
+
+            sender = peek["from_addr"]
+            if (
+                sender in IGNORE_SENDERS
+                or sender == mailbox
+                or "auto-" in peek["auto_submitted"]
+                or "mailer-daemon" in sender
+            ):
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "ignored", peek["subject"])
+                continue
+
+            is_agent_sender = sender in known_agent_mailboxes
+            all_rcpts = set(peek["to"]) | set(peek["cc"])
+            if is_agent_sender and (all_rcpts & DISTRIBUTION_LISTS) and not (all_rcpts & direct_aliases):
+                print(f"[mail-bridge] Ignored distribution-list copy on {mailbox} from {sender}: {peek['subject']}")
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "ignored-list", peek["subject"])
+                continue
+
+            topic_key = _normalize_topic_key(peek["subject"])
+            if is_agent_sender:
+                cap_reason = _agent_pair_over_limit(conn, sender, mailbox, topic_key)
+                if cap_reason:
+                    print(f"[mail-bridge] Agent rate/topic cap on {mailbox} from {sender}: {cap_reason}")
+                    _mark_ignored(conn, imap, mailbox, msg_id, uid, "loop-guarded", peek["subject"])
+                    continue
+
+            att_dir = os.path.join(cfg["attachments_dir"], slug, f"uid_{uid}_{uuid.uuid4().hex[:6]}")
+            parsed = fml.parse_email_message(raw_bytes, save_dir=att_dir)
+
+            existing = _lookup_thread_issue(cfg, conn, parsed, agent)
+            hops = int(existing.get("agent_hops") or 0) if existing else 0
+            if is_agent_sender and hops >= MAX_AGENT_THREAD_HOPS:
+                print(f"[mail-bridge] Thread hop guard on {mailbox} msg={msg_id} (hops={hops})")
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "loop-guarded", parsed["subject"])
+                continue
+
+            if not existing and MONITOR_ALERT_SUBJ_RE.search(parsed["subject"] or ""):
+                print(f"[mail-bridge] QuietOps ignored monitor email on {mailbox}: {parsed['subject']}")
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "ignored-monitor", parsed["subject"])
+                continue
+
+            if not existing and is_agent_sender:
+                print(f"[mail-bridge] QuietOps blocked new agent->agent email task on {mailbox} from {sender}: {parsed['subject']}")
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "ignored-agent-new", parsed["subject"])
+                continue
+
+            if not existing and is_agent_sender and BULLETIN_SUBJ_RE.search(parsed["subject"] or ""):
+                print(f"[mail-bridge] Ignored orphan agent bulletin on {mailbox} from {sender}: {parsed['subject']}")
+                _mark_ignored(conn, imap, mailbox, msg_id, uid, "ignored-bulletin", parsed["subject"])
+                continue
+
+            issue_id = ""
+            issue_ident = ""
+            if existing:
+                issue_id = existing["issue_id"]
+                issue_ident = existing.get("issue_identifier") or ""
+                body_md = _format_email_markdown(parsed, uid, mailbox, is_reply=True)
+                fml.paperclip_api(cfg, "POST", f"/api/issues/{issue_id}/comments", {"body": body_md})
+                iss = fml.paperclip_api(cfg, "GET", f"/api/issues/{issue_id}")
+                iss_status = (iss.get("status") or "").lower()
+                should_wake = True
+                if is_agent_sender and iss_status in ("done", "cancelled"):
+                    # Do not reopen closed issues or re-wake agents on polite/closing agent emails
+                    should_wake = False
+                elif not is_agent_sender and iss_status in ("done", "blocked", "cancelled", "in_review"):
+                    fml.paperclip_api(cfg, "PATCH", f"/api/issues/{issue_id}", {"status": "todo", "assigneeAgentId": agent["id"]})
+                elif is_agent_sender and iss_status in ("blocked", "in_review"):
+                    fml.paperclip_api(cfg, "PATCH", f"/api/issues/{issue_id}", {"status": "todo", "assigneeAgentId": agent["id"]})
+
+                if should_wake and (agent.get("status") or "").lower() == "paused":
+                    should_wake = False
+                    print(f"[mail-bridge] QuietOps skipped wake for paused agent {mailbox} on {issue_ident or issue_id}")
+                if should_wake:
+                    try:
+                        fml.paperclip_api(cfg, "POST", f"/api/agents/{agent['id']}/heartbeat/invoke", {
+                            "contextSnapshot": {"issueId": issue_id, "taskId": issue_id, "wakeReason": "email_reply"},
+                        })
+                    except Exception:
+                        pass
+                print(f"[mail-bridge] Threaded reply to {issue_ident or issue_id} ({mailbox}) from {sender} wake={should_wake}")
+            else:
+                subj = parsed["subject"] or "(no subject)"
+                low_s = subj.lower()
+                prio = "high" if any(k in low_s for k in ("urgent", "critical", "asap", "outage")) or "1" in parsed["importance"] or "high" in parsed["importance"] else "medium"
+                issue_payload = {
+                    "title": f"[Email] {subj}"[:180],
+                    "description": _format_email_markdown(parsed, uid, mailbox, is_reply=False),
+                    "assigneeAgentId": agent["id"],
+                    "status": "todo",
+                    "priority": prio,
+                }
+                created = fml.paperclip_api(cfg, "POST", f"/api/companies/{cid}/issues", issue_payload)
+                issue_id = created["id"]
+                issue_ident = created.get("identifier") or ""
+                print(f"[mail-bridge] Created task {issue_ident} ({mailbox}) from {sender}: {subj}")
+
+            now = time.time()
+            next_hops = hops + (1 if is_agent_sender else 0)
+            if is_agent_sender:
+                _record_agent_pair_event(conn, sender, mailbox, topic_key)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO thread_map
+                (message_id, issue_id, issue_identifier, agent_id, mailbox, subject, agent_hops, updated_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (msg_id, issue_id, issue_ident, agent["id"], mailbox, parsed["subject"][:240], next_hops, now),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO processed_messages
+                (mailbox, message_id, uid, issue_id, issue_identifier, direction, subject, created_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (mailbox, msg_id, uid, issue_id, issue_ident, "inbound", parsed["subject"][:240], now),
+            )
+            conn.commit()
+            imap.uid("store", uid, "+FLAGS", r"(\Seen)")
+            created_or_updated += 1
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+    return created_or_updated
+
+
+def run_pass(cfg) -> int:
+    agents = fml.list_company_agents(cfg)
+    known = {a["_mailbox"].lower() for a in agents if a.get("_mailbox")}
+    conn = fml.open_bridge_db(cfg)
+    _ensure_extra_tables(conn)
+    total = 0
+    try:
+        for agent in agents:
+            if not agent.get("_mailbox"):
+                continue
+            try:
+                total += process_mailbox(cfg, agent, conn, known)
+            except Exception as exc:
+                print(f"[mail-bridge] Warn polling {agent.get('_mailbox')}: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+    return total
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Poll Paperclip agent @rohan.run.place IMAP inboxes and create/update tasks")
+    ap.add_argument("--config", default=fml.DEFAULT_CONFIG_PATH)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--interval", type=int, default=10)
+    args = ap.parse_args()
+
+    cfg = fml.load_config(args.config)
+    if args.once:
+        run_pass(cfg)
+        return
+
+    print("[mail-bridge] Started polling Paperclip agent IMAP mailboxes...")
+    while True:
+        try:
+            run_pass(cfg)
+        except Exception as exc:
+            print(f"[mail-bridge] Loop error: {exc}", file=sys.stderr)
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    main()

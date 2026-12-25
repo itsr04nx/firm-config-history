@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""firm-agent-supervisor — detect agent loops, duplication and unsafe work.
+
+The oversight agent (IT Ops Lead) runs this every heartbeat. It looks at what
+the responder agents have actually been doing and answers three questions:
+
+  1. Is an agent looping (same issue, same words, same fix, repeated)?
+  2. Is work being duplicated (several agents/issues for one target, repeat
+     incident mails, the same ETA re-sent)?
+  3. Is the handling unsafe (restart storms, config edits without evidence,
+     unresolved incidents touched then abandoned)?
+
+It prints a "bigger picture" report and, with --notify, leaves ONE concise
+corrective comment on the affected issue (rate-limited per issue) telling the
+agent what to stop and what "done" looks like. It never restarts, edits or
+sends mail itself.
+
+Usage:
+  firm-agent-supervisor                # human report
+  firm-agent-supervisor --json         # machine-readable
+  firm-agent-supervisor --notify       # post corrective comments
+  firm-agent-supervisor --hours 6
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
+from pathlib import Path
+
+# Inside a Paperclip run, PAPERCLIP_API_URL is the bridge endpoint that accepts
+# the run-scoped agent key; the direct URL is for host/CLI use.
+BASE = (os.environ.get("PAPERCLIP_BASE_URL")
+        or os.environ.get("PAPERCLIP_API_URL")
+        or "http://172.30.0.7:3100").rstrip("/")
+COMPANY = os.environ.get("PAPERCLIP_COMPANY_ID", "3686b526-37c3-493b-957b-722b30270cef")
+THREAD_DB = os.environ.get("FIRM_INCIDENT_THREAD_DB", "/var/lib/firm-incident-mail/threads.db")
+STATE_DIR = Path(os.environ.get("FIRM_SUPERVISOR_STATE", "/var/lib/firm-agent-supervisor"))
+INDEX = Path("/home/ubuntu/Memory/incidents.md")
+
+
+def headers() -> dict:
+    h = {
+        "Host": "paperclip",
+        "remote-user": "rohan",
+        "remote-email": "rohan@rohan.run.place",
+        "remote-name": "rohan",
+        "remote-groups": "admins",
+        "Origin": "https://paperclip.rohan.run.place",
+        "Content-Type": "application/json",
+    }
+    key = os.environ.get("PAPERCLIP_API_KEY")
+    if key:
+        h["Authorization"] = f"Bearer {key}"
+        h.pop("remote-user", None)
+        h.pop("remote-email", None)
+        h.pop("remote-name", None)
+        h.pop("remote-groups", None)
+    return h
+
+
+def api(path: str, method: str = "GET", body: dict | None = None) -> object:
+    url = f"{BASE}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers(), method=method)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def as_list(value: object, *keys: str) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        for k in keys or ("items", "issues", "runs"):
+            if isinstance(value.get(k), list):
+                return value[k]
+    return []
+
+
+def norm(text: str) -> str:
+    t = (text or "").lower()
+    t = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27,}", " ", t)
+    t = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(:\d{2})?", " ", t)
+    t = re.sub(r"\b(roh|inc)-\d+\b", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip()
+
+
+def similar(a: str, b: str) -> float:
+    return SequenceMatcher(None, a[:1200], b[:1200]).ratio()
+
+
+def load_incidents() -> list[dict]:
+    rows = []
+    if not INDEX.exists():
+        return rows
+    for line in INDEX.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 6:
+            continue
+        m = re.search(r"INC-\d{4}-\d{2}-\d{2}-\d+", cells[0])
+        if not m:
+            continue
+        rows.append({
+            "id": m.group(0),
+            "summary": cells[1],
+            "ticket": cells[2],
+            "detected": cells[3],
+            "status": cells[4],
+            "severity": cells[5],
+            "owner": cells[6] if len(cells) > 6 else "",
+        })
+    return rows
+
+
+def mail_findings(hours: int) -> list[dict]:
+    findings = []
+    try:
+        if not Path(THREAD_DB).exists():
+            return findings
+        conn = sqlite3.connect(f"file:{THREAD_DB}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        cutoff = time.time() - hours * 3600
+        rows = conn.execute(
+            "SELECT incident_key, kind, subject, sent_at FROM incident_send "
+            "WHERE sent_at >= ? ORDER BY sent_at", (cutoff,)).fetchall()
+        conn.close()
+    except (sqlite3.Error, PermissionError, OSError) as exc:
+        return [{"kind": "mail-ledger", "severity": "low",
+                 "title": f"mail ledger unreadable: {exc}", "evidence": [], "advice": ""}]
+    by_incident = defaultdict(list)
+    for r in rows:
+        by_incident[r["incident_key"]].append(r)
+    for key, sends in by_incident.items():
+        kinds = Counter(s["kind"] for s in sends)
+        for kind, count in kinds.items():
+            if count > 1:
+                findings.append({
+                    "kind": "duplicate-mail",
+                    "severity": "medium",
+                    "key": key,
+                    "title": f"{count}× '{kind}' mails for {key} in {hours}h",
+                    "evidence": [s["subject"] for s in sends if s["kind"] == kind][:4],
+                    "advice": ("The thread ledger already suppresses repeats. Do not resend; "
+                               "inspect with `firm-incident-mail --incident <id> --thread-status`."),
+                })
+        if len(sends) >= 5:
+            findings.append({
+                "kind": "mail-volume",
+                "severity": "low",
+                "key": key,
+                "title": f"{len(sends)} incident mails for {key} in {hours}h",
+                "evidence": [f"{s['kind']}: {s['subject'][:70]}" for s in sends[-4:]],
+                "advice": "One ETA + one resolution is the norm. Consolidate updates.",
+            })
+    return findings
+
+
+def issue_findings(issues: list[dict], hours: int) -> list[dict]:
+    findings = []
+    open_issues = [i for i in issues if (i.get("status") or "").lower() not in ("done", "closed", "cancelled", "canceled")]
+    # duplicate open issues for the same target keyword
+    targets = defaultdict(list)
+    for i in open_issues:
+        title = (i.get("title") or "").lower()
+        m = re.search(r"\b(authelia|redis|nginx|sso|mailserver|snappymail|paperclip|kuma|netdata|disk|cpu|dns|lldap|squid|browser)\b", title)
+        if m:
+            targets[m.group(1)].append(i)
+    for target, group in targets.items():
+        if len(group) >= 3 and target not in ("paperclip",):
+            findings.append({
+                "kind": "duplicate-issues",
+                "severity": "medium",
+                "key": f"target:{target}",
+                "title": f"{len(group)} open issues mention '{target}'",
+                "evidence": [f"{i.get('identifier') or i.get('id','')[:8]}: {(i.get('title') or '')[:80]}" for i in group[:5]],
+                "advice": ("Pick the earliest open issue as the canonical one, comment there, and "
+                           "close or link the rest. One incident = one issue."),
+                "issue_id": group[0].get("id"),
+            })
+    # stalled issues: in-progress with no update for a long time
+    now = time.time()
+    for i in open_issues:
+        upd = i.get("updatedAt") or ""
+        try:
+            ts = time.mktime(time.strptime(upd[:19], "%Y-%m-%dT%H:%M:%S"))
+        except Exception:
+            continue
+        age_h = (now - ts) / 3600
+        if age_h > max(hours, 6) and (i.get("status") or "") in ("in_progress", "in-progress", "doing", "open"):
+            findings.append({
+                "kind": "stalled-issue",
+                "severity": "low",
+                "key": i.get("identifier") or i.get("id", ""),
+                "title": f"{i.get('identifier') or i.get('id','')[:8]} untouched for {age_h:.1f}h",
+                "evidence": [(i.get("title") or "")[:100]],
+                "advice": "Either finish it (verify + record + close) or write the blocker and hand it over.",
+                "issue_id": i.get("id"),
+            })
+    return findings
+
+
+def comment_findings(issues: list[dict], hours: int) -> list[dict]:
+    findings = []
+    cutoff = time.time() - hours * 3600
+    for i in issues[:40]:
+        iid = i.get("id")
+        if not iid:
+            continue
+        try:
+            comments = as_list(api(f"/api/issues/{iid}/comments?limit=100"), "comments")
+        except Exception:
+            continue
+        recent = []
+        for c in comments:
+            ts = c.get("createdAt") or ""
+            try:
+                t = time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+            except Exception:
+                continue
+            if t >= cutoff:
+                recent.append(c)
+        if len(recent) < 5:
+            continue
+        bodies = [norm(c.get("body") or c.get("content") or "") for c in recent]
+        dup = 0
+        for a in range(len(bodies)):
+            for b in range(a + 1, len(bodies)):
+                if bodies[a] and similar(bodies[a], bodies[b]) > 0.85:
+                    dup += 1
+        if dup >= 2 or len(recent) >= 8:
+            findings.append({
+                "kind": "comment-loop",
+                "severity": "high" if dup >= 3 else "medium",
+                "key": i.get("identifier") or iid[:8],
+                "title": (f"{len(recent)} comments in {hours}h, {dup} near-duplicate pair(s) "
+                          f"on {i.get('identifier') or iid[:8]}"),
+                "evidence": [(c.get("body") or "")[:120].replace("\n", " ") for c in recent[-3:]],
+                "advice": ("Stop restating the same status. Post only new evidence or a decision. "
+                           "If blocked, escalate once with the exact ask."),
+                "issue_id": iid,
+            })
+    return findings
+
+
+def run_findings(runs: list[dict], hours: int) -> list[dict]:
+    findings = []
+    cutoff = time.time() - hours * 3600
+    by_agent = defaultdict(list)
+    for r in runs:
+        ts = r.get("startedAt") or ""
+        try:
+            t = time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+        except Exception:
+            continue
+        if t < cutoff:
+            continue
+        by_agent[r.get("agentId", "?")].append(r)
+    for agent, group in by_agent.items():
+        if len(group) >= 25:
+            findings.append({
+                "kind": "run-loop",
+                "severity": "medium",
+                "key": f"agent:{agent[:8]}",
+                "title": f"agent {agent[:8]} ran {len(group)}× in {hours}h — inspect for a loop",
+                "evidence": [str((r.get("summary") or "")[:70]) for r in group[-3:] if r.get("summary")],
+                "advice": ("High run volume can be per-mail/per-alert work or a loop. Check whether "
+                           "runs reach a new state; if they repeat the same check, batch the work: "
+                           "one run should leave the issue in a named state."),
+            })
+        # identical summaries → same work repeated
+        sums = Counter(norm(r.get("summary") or "") for r in group if r.get("summary"))
+        for summary, count in sums.items():
+            if count >= 3 and summary:
+                findings.append({
+                    "kind": "repeat-work",
+                    "severity": "medium",
+                    "key": f"agent:{agent[:8]}",
+                    "title": f"same run outcome {count}× by {agent[:8]}: {summary[:60]}",
+                    "evidence": [summary[:120]],
+                    "advice": "This is a loop: change the approach or escalate; do not repeat the same run.",
+                })
+    return findings
+
+
+def bigger_picture(incidents: list[dict], issues: list[dict], runs: list[dict]) -> list[str]:
+    open_i = [i for i in issues if (i.get("status") or "").lower() not in ("done", "closed", "cancelled", "canceled")]
+    def _done(status: str) -> bool:
+        plain = re.sub(r"[^a-z]", "", (status or "").lower())
+        return plain.startswith(("resolved", "closed", "mitigated"))
+
+    active_inc = [i for i in incidents if not _done(i["status"])]
+    lines = [
+        f"docs index: {len(incidents)} incidents ({len(active_inc)} not resolved), "
+        f"{len(issues)} Paperclip issues ({len(open_i)} open), {len(runs)} recent runs",
+    ]
+    for i in active_inc[:6]:
+        lines.append(f"  ACTIVE {i['id']} {i['severity']} {i['status']} — {i['summary'][:90]}")
+    if open_i:
+        lines.append("  open issues: " + ", ".join((i.get("identifier") or i.get("id", "")[:8]) for i in open_i[:10]))
+    return lines
+
+
+def notify(finding: dict, report_date: str) -> bool:
+    iid = finding.get("issue_id")
+    if not iid or finding.get("severity") not in ("high", "medium"):
+        return False
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state_file = STATE_DIR / "notified.json"
+    state = {}
+    if state_file.exists():
+        try:
+            state = json.loads(state_file.read_text())
+        except Exception:
+            state = {}
+    key = hashlib.sha256(f"{iid}|{finding['kind']}|{report_date}".encode()).hexdigest()[:16]
+    if key in state:
+        return False
+    body = (
+        f"**Oversight review (IT Ops Lead)** — {finding['kind']}\n\n"
+        f"{finding['title']}.\n\n"
+        f"**What to do instead:** {finding['advice']}\n\n"
+        "_This is a process comment, not a new incident. Do not restart services or resend mail "
+        "in response to it. If you disagree, reply with the evidence._"
+    )
+    try:
+        api(f"/api/issues/{iid}/comments", "POST", {"body": body})
+    except Exception as exc:
+        print(f"notify failed for {iid}: {exc}", file=sys.stderr)
+        return False
+    state[key] = time.time()
+    state_file.write_text(json.dumps(state, indent=1))
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Supervise agent incident handling")
+    ap.add_argument("--hours", type=int, default=6)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--notify", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        issues = as_list(api(f"/api/companies/{COMPANY}/issues?limit=200"), "issues")
+    except Exception as exc:
+        print(f"firm-agent-supervisor: cannot read issues: {exc}", file=sys.stderr)
+        return 2
+    try:
+        runs = as_list(api(f"/api/companies/{COMPANY}/heartbeat-runs?limit=300"), "runs")
+    except Exception:
+        runs = []
+    incidents = load_incidents()
+    try:
+        agents = as_list(api(f"/api/companies/{COMPANY}/agents"), "agents")
+    except Exception:
+        agents = []
+    paused_agents = [a.get("name") or a.get("id", "")[:8] for a in agents if (a.get("status") or "").lower() == "paused"]
+
+    findings = []
+    if paused_agents:
+        findings.append({
+            "kind": "paused-responders",
+            "severity": "medium",
+            "key": "agents:paused",
+            "title": f"{len(paused_agents)} responder agent(s) paused — do not force-escalate",
+            "evidence": paused_agents[:8],
+            "advice": "QuietOps policy: responder agents are paused; report once to the board and stop repeat escalation mail.",
+        })
+    findings += comment_findings(issues, args.hours)
+    findings += issue_findings(issues, args.hours)
+    findings += run_findings(runs, args.hours)
+    findings += mail_findings(args.hours)
+
+    report = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "window_hours": args.hours,
+        "bigger_picture": bigger_picture(incidents, issues, runs),
+        "findings": findings,
+    }
+
+    if args.notify:
+        report["notified"] = [f for f in findings if notify(f, report["generated_at"][:10])]
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    latest = STATE_DIR / "latest.json"
+    latest.write_text(json.dumps(report, indent=1))
+    (STATE_DIR / "latest.md").write_text(render(report), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, indent=1))
+    else:
+        print(render(report))
+    return 0
+
+
+def render(report: dict) -> str:
+    lines = ["# Agent supervision review", ""]
+    lines.append(f"_{report['generated_at']} · last {report['window_hours']}h_")
+    lines.append("")
+    lines.append("## Bigger picture")
+    lines += [f"- {ln}" if not ln.startswith("  ") else ln for ln in report["bigger_picture"]]
+    lines.append("")
+    lines.append(f"## Findings ({len(report['findings'])})")
+    if not report["findings"]:
+        lines.append("- No loops, duplication or unsafe patterns detected. Keep it that way.")
+    for f in sorted(report["findings"], key=lambda x: {"high": 0, "medium": 1, "low": 2}.get(x["severity"], 3)):
+        lines.append("")
+        lines.append(f"### [{f['severity'].upper()}] {f['title']}")
+        for e in f.get("evidence", [])[:3]:
+            lines.append(f"  - `{str(e)[:150]}`")
+        if f.get("advice"):
+            lines.append(f"  - **Fix:** {f['advice']}")
+    return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    sys.exit(main())

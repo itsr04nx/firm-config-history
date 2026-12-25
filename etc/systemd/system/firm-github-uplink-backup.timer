@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Firm GitHub Uplink Backup daily at 03:30 IST (22:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 UTC
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

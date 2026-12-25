@@ -1,0 +1,41 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+services:
+  paperclip:
+    image: ghcr.io/paperclipai/paperclip:latest
+    container_name: paperclip
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    cpus: "0.50"
+    pids_limit: 2048
+    stop_grace_period: 90s
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      PAPERCLIP_HOME: "/paperclip"
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated"
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "private"
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.rohan.run.place"
+      PAPERCLIP_ALLOWED_HOSTNAMES: "paperclip,paperclip.rohan.run.place,172.30.0.7,172.18.0.12,100.72.142.64,localhost"
+      BETTER_AUTH_SECRET:<REDACTED>
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET:<REDACTED>
+      SERVE_UI: "true"
+      USER_UID: 1000
+      USER_GID: 1000
+    volumes:
+      - ./data:/paperclip
+      - ./server.mjs:/app/server/dist-runtime/server.mjs:ro
+    networks:
+      browser-net:
+        ipv4_address: 172.30.0.7
+      authelia_default:
+        ipv4_address: 172.18.0.12
+
+networks:
+  browser-net:
+    external: true
+  authelia_default:
+    external: true

@@ -1,0 +1,7 @@
+[Unit]
+Description=Project QuietOps: AI Gateway direct health check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ai-gateway-health-check.sh

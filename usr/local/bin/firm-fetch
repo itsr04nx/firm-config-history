@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Zero-key firm-wide Web Fetch CLI backed by Internal Hub / Firm AI Gateway (DeepSeek Fetch)."""
+import argparse, getpass, json, os, urllib.request
+
+ENDPOINTS = (
+    os.getenv("FIRM_FETCH_URL"),
+    "http://172.30.0.4:8080/api/fetch",
+    "http://100.100.224.19:4000/v1/tools/fetch",
+)
+
+def main():
+    p = argparse.ArgumentParser(description="Fetch a web page as clean Markdown internally (no key needed)")
+    p.add_argument("url", help="Full http/https URL")
+    p.add_argument("--json", action="store_true", help="Print raw JSON output")
+    args = p.parse_args()
+
+    body = json.dumps({"url": args.url}).encode()
+    caller = os.getenv("PAPERCLIP_AGENT_ID") or getpass.getuser()
+    last_err = None
+    data = None
+    for ep in ENDPOINTS:
+        if not ep:
+            continue
+        try:
+            req = urllib.request.Request(
+                ep, data=body, method="POST",
+                headers={"Content-Type": "application/json", "X-Caller-Name": caller},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = json.loads(r.read().decode())
+                break
+        except Exception as e:
+            last_err = e
+    if data is None:
+        raise SystemExit(f"firm-fetch error: {last_err}")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    if data.get("title"):
+        print(f"# {data['title']}\n")
+    print(data.get("content", ""))
+
+if __name__ == "__main__":
+    main()

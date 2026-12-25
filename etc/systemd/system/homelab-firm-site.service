@@ -1,0 +1,21 @@
+[Unit]
+Description=Rohan.run.place Firm Website (firm.rohan.run.place)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+SupplementaryGroups=docker
+WorkingDirectory=/home/ubuntu/Workspace/firm-site
+Environment=FIRM_SITE_BIND=172.18.0.1
+Environment=FIRM_SITE_PORT=17180
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/firm-site/server.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

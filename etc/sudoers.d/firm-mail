@@ -1,0 +1,3 @@
+# Allow host shell & OpenCode users to send corporate email safely via firm-mail-host-send
+admin,rohan,ubuntu,opc ALL=(root) NOPASSWD: /usr/local/sbin/firm-mail-host-send *
+admin,rohan,ubuntu,opc ALL=(root) NOPASSWD: /usr/local/sbin/firm-mail-host-send

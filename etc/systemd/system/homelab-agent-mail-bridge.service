@@ -1,0 +1,17 @@
+[Unit]
+Description=Rohan Homelab Agent Mail Bridge (Dovecot IMAP <-> Paperclip Tasks)
+After=network-online.target mailstack.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=paperclip
+Group=paperclip
+ExecStart=/usr/local/bin/homelab-agent-mail-bridge --interval 60
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

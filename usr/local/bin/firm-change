@@ -1,0 +1,474 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/usr/bin/env python3
+"""firm-change — unified Git change tracking, secret-scanning & rollback across
+all homelab code and infrastructure configuration repos.
+
+Tracks edits made by humans, Paperclip agents, and OpenCode runners with
+machine-readable Git trailers and non-destructive `git revert` rollback.
+Also powers the 15-minute `firm-change-watch.timer` drift snapshotter so
+direct unattributed edits are never lost.
+
+Usage:
+  firm-change repos
+  firm-change status [repo]
+  firm-change commit <repo> -m "message" [--actor NAME] [--paths P ...] [--all]
+  firm-change log <repo> [-n 15]
+  firm-change diff <repo> [rev]
+  firm-change rollback <repo> [commit] [--actor NAME]
+  firm-change snapshot
+  firm-change install-hooks
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import os
+import pwd
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+REPOS: Dict[str, Path] = {
+    "myai": Path("/home/ubuntu/Workspace/myai"),
+    "browser-gateway": Path("/home/ubuntu/Workspace/browser/gateway"),
+    "browser-infra": Path("/home/ubuntu/Workspace/browser"),
+    "authelia-nginx": Path("/home/ubuntu/Workspace/authelia/nginx"),
+    "ai-gateway": Path("/home/ubuntu/Workspace/ai-gateway"),
+    "paperclip": Path("/home/ubuntu/Workspace/paperclip"),
+    "db-explorer": Path("/home/ubuntu/Workspace/db-explorer"),
+    "jobs": Path("/home/ubuntu/Workspace/jobs"),
+    "incident-viewer": Path("/home/ubuntu/Workspace/incident-viewer"),
+    "repo-explorer": Path("/home/ubuntu/Workspace/repo-explorer"),
+    "run-ui": Path("/home/ubuntu/Workspace/run-ui"),
+    "memory": Path("/home/ubuntu/Memory"),
+}
+
+# Memory is managed by `firm-docs`; skip it during automatic drift snapshots.
+AUTO_SKIP_REPOS = {"memory"}
+
+KNOWN_ACTORS: Dict[str, Tuple[str, str]] = {
+    "it-admin-agent": ("IT Admin Agent", "it-admin-agent@rohan.run.place"),
+    "it-operations-agent": ("IT Operations Agent", "it-operations-agent@rohan.run.place"),
+    "infra-maintenance-agent": ("Infra Maintenance Agent", "infra-maintenance-agent@rohan.run.place"),
+    "user-onboarding-agent": ("User Onboarding Agent", "user-onboarding-agent@rohan.run.place"),
+    "antigravity-agent": ("Antigravity Agent", "antigravity-agent@rohan.run.place"),
+    "opencode-runner": ("OpenCode Runner", "opencode-runner@rohan.run.place"),
+    "drift-watch": ("Drift Watch", "drift-watch@rohan.run.place"),
+    "it-lead": ("Priya Raghavan", "it-lead@rohan.run.place"),
+    "priya-raghavan": ("Priya Raghavan", "it-lead@rohan.run.place"),
+    "michael-o-connor": ("Michael O'Connor", "it@rohan.run.place"),
+    "ceo": ("Elizabeth Sinclair", "ceo@rohan.run.place"),
+    "hr": ("Jennifer Walters", "hr@rohan.run.place"),
+    "george": ("George", "george@rohan.run.place"),
+    "rohan": ("Rohan", "rohan@rohan.run.place"),
+}
+
+FORBIDDEN_PATH_RE = re.compile(
+    r"(^|/)(?:\.env(?:\..*)?|ssl|data|access-backups|logs|__pycache__)(/|$)"
+    r"|\.(?:pem|key|crt|p12|pfx|db|sqlite|sqlite3|bak|old)(?:[._-].*)?$"
+    r"|id_(?:rsa|ed25519|ecdsa)|ssh_.*_ed25519$",
+    re.IGNORECASE,
+)
+
+SECRET_CONTENT_RES =<REDACTED>
+    ("private key header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("OpenAI/API sk- token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}\b")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("requirepass literal", re.compile(r'"--requirepass"\s*,\s*"[^"]{6,}"')),
+    (
+        "hardcoded secret literal",
+        re.compile(
+            r"""\b(?:API_KEY|SECRET_KEY|CLIENT_SECRET|PASSWORD|PASSWD|ACCESS_TOKEN)\s*[:=]\s*["'](?!\s*(?:\$|os\.|getenv|process\.env|<|\[REDACTED|changeme|example|placeholder))[^"']{14,}["']""",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+def git_run(repo: Path, args: List[str], check: bool = False, env: Optional[dict] = None) -> subprocess.CompletedProcess:
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={repo}", "-C", str(repo), *args],
+        text=True,
+        capture_output=True,
+        check=check,
+        env=full_env,
+    )
+
+
+def resolve_actor(hint: str = "") -> Tuple[str, str, str, str]:
+    """Return (name, email, slug, source)."""
+    raw = (
+        hint
+        or os.environ.get("FIRM_AGENT")
+        or os.environ.get("PAPERCLIP_AGENT_NAME")
+        or os.environ.get("PAPERCLIP_AGENT_SLUG")
+        or os.environ.get("OPENCODE_AGENT")
+        or os.environ.get("OPENCODE_USER")
+        or os.environ.get("SUDO_USER")
+        or os.environ.get("USER")
+        or "unknown"
+    ).strip()
+    if (
+        not hint
+        and os.environ.get("OPENCODE_SESSION_ID")
+        and not os.environ.get("FIRM_AGENT")
+        and not os.environ.get("OPENCODE_AGENT")
+        and not os.environ.get("OPENCODE_USER")
+        and not os.environ.get("PAPERCLIP_AGENT_NAME")
+        and not os.environ.get("PAPERCLIP_AGENT_SLUG")
+    ):
+        raw = "opencode-runner"
+
+    if os.environ.get("PAPERCLIP_RUN_ID") or os.environ.get("PAPERCLIP_AGENT_ID"):
+        source = "paperclip"
+    elif os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("OPENCODE_AGENT") or "opencode" in raw.lower():
+        source = "opencode"
+    elif raw.lower() == "drift-watch":
+        source = "auto-drift"
+    elif "agent" in raw.lower():
+        source = "agent"
+    else:
+        source = "human"
+
+    slug = re.sub(r"[^a-z0-9._-]+", "-", raw.lower()).strip("-") or "unknown"
+    if slug in KNOWN_ACTORS:
+        n, e = KNOWN_ACTORS[slug]
+        return n, e, slug, source
+    if "@" in raw:
+        local = raw.split("@", 1)[0].lower()
+        if local in KNOWN_ACTORS:
+            n, e = KNOWN_ACTORS[local]
+            return n, e, local, source
+    m = re.match(r"^(.+?)\s*<([^>]+)>$", raw)
+    if m:
+        return m.group(1).strip(), m.group(2).strip(), slug, source
+    return raw, f"{slug}@rohan.run.place", slug, source
+
+
+def scan_staged(repo: Path) -> List[str]:
+    """Scan staged file paths & added lines for secrets. Returns list of violations."""
+    violations: List[str] = []
+    names = git_run(repo, ["diff", "--cached", "--name-only"]).stdout.splitlines()
+    for nm in names:
+        nm_s = nm.strip()
+        if nm_s and FORBIDDEN_PATH_RE.search(nm_s):
+            violations.append(f"forbidden path: {nm_s}")
+    diff = git_run(repo, ["diff", "--cached", "-U0", "--no-color"]).stdout
+    cur_file = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:]
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:]
+        for label, rx in SECRET_CONTENT_RES:
+            if rx.search(body):
+                violations.append(f"{label} in {cur_file}")
+                break
+    return violations
+
+
+def build_trailers(repo_slug: str, name: str, email: str, slug: str, source: str) -> str:
+    try:
+        os_user = pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:
+        os_user = str(os.geteuid())
+    lines = [
+        f"Actor: {name} <{email}>",
+        f"Actor-Slug: {slug}",
+        f"Source: {source}",
+        f"Change-Repo: {repo_slug}",
+        f"OS-User: {os_user}",
+        f"OS-Uid: {os.geteuid()}",
+    ]
+    for label, var in (
+        ("Paperclip-Run-Id", "PAPERCLIP_RUN_ID"),
+        ("Paperclip-Task-Id", "PAPERCLIP_TASK_ID"),
+        ("Paperclip-Agent-Id", "PAPERCLIP_AGENT_ID"),
+        ("OpenCode-Session", "OPENCODE_SESSION_ID"),
+    ):
+        val = os.environ.get(var, "").strip()
+        if val:
+            lines.append(f"{label}: {val}")
+    return "\n".join(lines)
+
+
+def file_owner_note(repo: Path, paths: List[str]) -> str:
+    notes = []
+    for rel_p in paths[:20]:
+        fp = repo / rel_p
+        if not fp.exists():
+            notes.append(f"- {rel_p} (deleted)")
+            continue
+        try:
+            st = fp.stat()
+            owner = pwd.getpwuid(st.st_uid).pw_name
+            mt = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            notes.append(f"- {rel_p} (owner={owner}, mtime={mt})")
+        except Exception:
+            notes.append(f"- {rel_p}")
+    return "\n".join(notes)
+
+
+def get_repo(slug: str) -> Tuple[str, Path]:
+    k = (slug or "").strip().lower()
+    if k not in REPOS:
+        raise SystemExit(f"Unknown repo '{slug}'. Valid: {', '.join(sorted(REPOS))}")
+    p = REPOS[k]
+    if not (p / ".git").exists():
+        raise SystemExit(f"Repo '{k}' at {p} is not initialized with Git.")
+    return k, p
+
+
+def cmd_repos(_args) -> int:
+    print(f"{'REPO':<18} {'DIRTY':>5}  {'LAST':<10}  {'AUTHOR':<24}  SUBJECT")
+    print("-" * 100)
+    for slug, path in REPOS.items():
+        if not (path / ".git").exists():
+            print(f"{slug:<18} {'NO':>5}  {'-':<10}  {'(not git)':<24}  {path}")
+            continue
+        dirty = len([l for l in git_run(path, ["status", "--porcelain"]).stdout.splitlines() if l.strip()])
+        lg = git_run(path, ["log", "-n", "1", "--format=%ad|%an|%s", "--date=short"]).stdout.strip()
+        if lg:
+            d, a, s = lg.split("|", 2)
+        else:
+            d, a, s = "-", "(no commits)", ""
+        print(f"{slug:<18} {dirty:>5}  {d:<10}  {a[:24]:<24}  {s[:48]}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    targets = [get_repo(args.repo)] if args.repo else [(k, p) for k, p in REPOS.items() if (p / ".git").exists()]
+    any_dirty = False
+    for slug, path in targets:
+        out = [l for l in git_run(path, ["status", "--porcelain"]).stdout.splitlines() if l.strip()]
+        if out:
+            any_dirty = True
+            print(f"=== {slug} ({len(out)} uncommitted) ===")
+            for l in out[:30]:
+                print("  " + l)
+            if len(out) > 30:
+                print(f"  ... ({len(out) - 30} more)")
+    if not any_dirty:
+        print("All tracked repositories are clean.")
+    return 0
+
+
+def _commit_locked(slug: str, repo: Path, message: str, actor_hint: str, paths: Optional[List[str]], stage_all: bool, is_drift: bool = False) -> int:
+    if slug == "memory" and not is_drift:
+        print("Note: 'memory' is normally committed via `firm-docs commit`.", file=sys.stderr)
+    lock_path = repo / ".git" / "firm-change.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if paths:
+            res = git_run(repo, ["add", "-A", "--", *paths])
+        elif stage_all:
+            res = git_run(repo, ["add", "-A"])
+        else:
+            res = git_run(repo, ["add", "-u"])
+        if res.returncode != 0:
+            print(f"[ERR] git add failed in {slug}: {res.stderr.strip()}", file=sys.stderr)
+            return 1
+
+        staged = [l.strip() for l in git_run(repo, ["diff", "--cached", "--name-only"]).stdout.splitlines() if l.strip()]
+        if not staged:
+            if not is_drift:
+                print(f"[{slug}] Nothing staged to commit.")
+            return 0
+
+        violations = scan_staged(repo)
+        if violations:
+            # Unstage forbidden paths so index stays clean
+            git_run(repo, ["reset", "HEAD", "--", "."])
+            print(f"[BLOCKED] Secret/forbidden file check failed in {slug}:", file=sys.stderr)
+            for v in violations[:15]:
+                print(f"  - {v}", file=sys.stderr)
+            return 2
+
+        if is_drift:
+            # The watcher cannot know who edited the working tree; never
+            # impersonate a human or agent. Preserve the change but mark the
+            # attribution as unverified.
+            name, email, a_slug, source = (
+                "Unattributed Change",
+                "unattributed@rohan.run.place",
+                "unattributed",
+                "auto-drift-unverified",
+            )
+        else:
+            name, email, a_slug, source = resolve_actor(actor_hint)
+        trailers = build_trailers(slug, name, email, a_slug, source)
+        if is_drift:
+            trailers += "\nDetected-By: Drift Watch <drift-watch@rohan.run.place>\nAttribution: unverified"
+        body_extra = ""
+        if is_drift:
+            body_extra = "\n\nFiles changed directly (not committed via firm-change):\n" + file_owner_note(repo, staged)
+        full_msg = f"{message.strip()}{body_extra}\n\n{trailers}\n"
+        env = {
+            "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": email,
+            "GIT_COMMITTER_NAME": name,
+            "GIT_COMMITTER_EMAIL": email,
+        }
+        cr = git_run(repo, ["commit", "-m", full_msg, "--no-verify"], env=env)
+        if cr.returncode != 0:
+            print(f"[ERR] git commit failed in {slug}: {cr.stderr.strip() or cr.stdout.strip()}", file=sys.stderr)
+            return 1
+        h = git_run(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        print(f"[{slug}] committed {h} as {name} <{email}> ({source}) — {len(staged)} file(s)")
+        return 0
+
+
+def cmd_commit(args) -> int:
+    slug, repo = get_repo(args.repo)
+    return _commit_locked(slug, repo, args.message, args.actor or "", args.paths, bool(args.all), is_drift=False)
+
+
+def cmd_snapshot(_args) -> int:
+    rc = 0
+    for slug, repo in REPOS.items():
+        if slug in AUTO_SKIP_REPOS or not (repo / ".git").exists():
+            continue
+        dirty = [l for l in git_run(repo, ["status", "--porcelain"]).stdout.splitlines() if l.strip()]
+        if not dirty:
+            continue
+        msg = f"chore(drift-watch): unattributed snapshot {len(dirty)} uncommitted change(s) in {slug}"
+        r = _commit_locked(slug, repo, msg, "drift-watch", None, True, is_drift=True)
+        if r != 0:
+            rc = r
+    return rc
+
+
+def cmd_log(args) -> int:
+    slug, repo = get_repo(args.repo)
+    fmt = "%h | %ad | %an <%ae> | %s%n  %(trailers:key=Source,key=Paperclip-Run-Id,key=Paperclip-Task-Id,key=OpenCode-Session,separator=' · ')"
+    res = git_run(repo, ["log", f"-n{args.number}", f"--format={fmt}", "--date=format:%Y-%m-%d %H:%M"])
+    print(f"=== {slug} ({repo}) ===")
+    for line in res.stdout.splitlines():
+        if line.strip():
+            print(line)
+    return 0
+
+
+def cmd_diff(args) -> int:
+    slug, repo = get_repo(args.repo)
+    cmd = ["diff", args.rev] if args.rev else ["diff"]
+    print(git_run(repo, cmd).stdout)
+    return 0
+
+
+def cmd_rollback(args) -> int:
+    slug, repo = get_repo(args.repo)
+    target = args.commit or "HEAD"
+    if git_run(repo, ["status", "--porcelain"]).stdout.strip():
+        print(f"[ERR] {slug} has uncommitted changes. Commit or stash them first (or run `firm-change snapshot`).", file=sys.stderr)
+        return 1
+    name, email, a_slug, source = resolve_actor(args.actor or "")
+    env = {
+        "GIT_AUTHOR_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_COMMITTER_EMAIL": email,
+    }
+    lock_path = repo / ".git" / "firm-change.lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        rv = git_run(repo, ["revert", "--no-edit", target], env=env)
+        if rv.returncode != 0:
+            git_run(repo, ["revert", "--abort"])
+            print(f"[ERR] revert failed: {rv.stderr.strip() or rv.stdout.strip()}", file=sys.stderr)
+            return 1
+        # Append attribution trailers cleanly via amend
+        old_msg = git_run(repo, ["log", "-n", "1", "--format=%B"]).stdout.strip()
+        trailers = build_trailers(slug, name, email, a_slug, source)
+        git_run(repo, ["commit", "--amend", "-m", f"{old_msg}\n\n{trailers}\nRollback-Of: {target}\n", "--no-verify"], env=env)
+        h = git_run(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        print(f"[{slug}] reverted {target} -> new commit {h} as {name} <{email}> ({source})")
+        print("Reminder: reload/restart the affected service (e.g., nginx / systemd / docker) to apply the reverted config.")
+    return 0
+
+
+HOOK_SCRIPT = """#!/usr/bin/env bash
+set -euo pipefail
+# Installed by firm-change: block accidental secret or forbidden-file commits
+NAMES=$(git diff --cached --name-only)
+for f in $NAMES; do
+  if echo "$f" | grep -qiE '(^|/)(\\.env(\\..*)?|ssl|data|access-backups|logs)(/|$)|\\.(pem|key|crt|p12|pfx|db|sqlite|sqlite3|bak)([._-].*)?$|id_(rsa|ed25519|ecdsa)|ssh_.*_ed25519$'; then
+    echo "[firm-change hook] BLOCKED forbidden path: $f" >&2
+    exit 1
+  fi
+done
+if git diff --cached -U0 --no-color | grep -E '^\\+[^+]' | grep -qE '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\\bsk-[A-Za-z0-9_-]{20,}\\b|\\b(ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}\\b|\\bAKIA[0-9A-Z]{16}\\b'; then
+  echo "[firm-change hook] BLOCKED potential secret in staged diff!" >&2
+  exit 1
+fi
+"""
+
+
+def cmd_install_hooks(_args) -> int:
+    for slug, repo in REPOS.items():
+        if slug in AUTO_SKIP_REPOS or not (repo / ".git").exists():
+            continue
+        hp = repo / ".git" / "hooks" / "pre-commit"
+        hp.write_text(HOOK_SCRIPT, encoding="utf-8")
+        os.chmod(hp, 0o755)
+        print(f"[OK] installed pre-commit hook in {slug}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="firm-change", description="Unified Git change tracking, secret-scanning & rollback")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("repos", help="List tracked repos and last commit")
+    sp_st = sub.add_parser("status", help="Show uncommitted drift across repos")
+    sp_st.add_argument("repo", nargs="?")
+
+    sp_c = sub.add_parser("commit", help="Commit changes with actor attribution & secret scan")
+    sp_c.add_argument("repo")
+    sp_c.add_argument("-m", "--message", required=True)
+    sp_c.add_argument("--actor", "--agent", dest="actor", default="")
+    sp_c.add_argument("--paths", nargs="*", default=None)
+    sp_c.add_argument("--all", action="store_true")
+
+    sp_l = sub.add_parser("log", help="Show commit history with identity trailers")
+    sp_l.add_argument("repo")
+    sp_l.add_argument("-n", "--number", type=int, default=12)
+
+    sp_d = sub.add_parser("diff", help="Show diff for a repo")
+    sp_d.add_argument("repo")
+    sp_d.add_argument("rev", nargs="?")
+
+    sp_r = sub.add_parser("rollback", help="Non-destructive revert of a commit")
+    sp_r.add_argument("repo")
+    sp_r.add_argument("commit", nargs="?", default="HEAD")
+    sp_r.add_argument("--actor", "--agent", dest="actor", default="")
+
+    sub.add_parser("snapshot", help="Auto-snapshot uncommitted drift across managed repos")
+    sub.add_parser("install-hooks", help="Install secret-blocking pre-commit hooks")
+
+    args = p.parse_args()
+    handlers = {
+        "repos": cmd_repos,
+        "status": cmd_status,
+        "commit": cmd_commit,
+        "log": cmd_log,
+        "diff": cmd_diff,
+        "rollback": cmd_rollback,
+        "snapshot": cmd_snapshot,
+        "install-hooks": cmd_install_hooks,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically sync OpenCode console credentials into Paperclip
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=30s
+Unit=opencode-cred-sync.service
+
+[Install]
+WantedBy=timers.target

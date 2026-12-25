@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""firm-config-history — ask what changed in the homelab config, and when.
+
+Reads the local mirror repo at /var/lib/firm-config-history (written by
+`firm-config-snapshot`). Secrets are redacted; the mirror is local-only.
+
+Examples
+--------
+  firm-config-history log                                  # recent snapshots
+  firm-config-history log authelia/docker-compose.yml      # history of one file
+  firm-config-history show HEAD~1 authelia/docker-compose.yml
+  firm-config-history diff HEAD~1                          # what changed last time
+  firm-config-history diff HEAD~3 authelia/docker-compose.yml
+  firm-config-history search "127.0.0.1"                   # when did this string appear?
+  firm-config-history changes mailstack-reconcile.sh       # commits touching a file
+  firm-config-history status                               # drift vs last snapshot
+  firm-config-history snapshot                             # snapshot now (root/paperclip)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(os.environ.get("FIRM_CONFIG_REPO", "/var/lib/firm-config-history"))
+
+
+def git(args: list[str], check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(REPO), *args], text=True,
+                          capture_output=True, check=check)
+
+
+def resolve_path(p: str) -> str:
+    """Accept absolute, repo-relative, or a bare filename; return repo path."""
+    p = (p or "").strip()
+    if not p:
+        return ""
+    p = p.lstrip("/")
+    if (REPO / p).exists():
+        return p
+    # suffix match against tracked files
+    ls = git(["ls-files"]).stdout.splitlines()
+    cands = [f for f in ls if f.endswith("/" + p) or f == p]
+    if not cands:
+        # try basename match
+        base = p.rsplit("/", 1)[-1]
+        cands = [f for f in ls if f.rsplit("/", 1)[-1] == base]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
+        print(f"firm-config-history: '{p}' matches multiple files:", file=sys.stderr)
+        for c in cands[:20]:
+            print(f"  {c}", file=sys.stderr)
+        sys.exit(2)
+    return p
+
+
+def cmd_log(args) -> int:
+    gargs = ["log", f"-n{args.limit}", "--date=iso-strict",
+             "--pretty=format:%h  %ad  %s"]
+    if args.path:
+        gargs += ["--", resolve_path(args.path)]
+    if args.grep:
+        gargs += ["--grep", args.grep]
+    r = git(gargs)
+    print(r.stdout or "(no history yet)")
+    return 0
+
+
+def cmd_changes(args) -> int:
+    path = resolve_path(args.path)
+    r = git(["log", "-n", str(args.limit), "--date=short",
+             "--pretty=format:%h  %ad  %s", "--", path])
+    print(f"# {path}")
+    print(r.stdout or "(no changes recorded)")
+    return 0
+
+
+def cmd_show(args) -> int:
+    if args.path:
+        r = git(["show", f"{args.rev}:{resolve_path(args.path)}"])
+    else:
+        r = git(["show", "--stat", "--date=iso-strict",
+                 "--pretty=format:%h %ad %s%n%n%b", args.rev])
+    if r.returncode != 0:
+        print(r.stderr.strip() or "not found", file=sys.stderr)
+        return 1
+    print(r.stdout)
+    return 0
+
+
+def cmd_diff(args) -> int:
+    rev = args.rev or "HEAD~1"
+    gargs = ["diff", rev]
+    if args.rev and ".." not in args.rev and "^" not in args.rev and "~" not in args.rev:
+        gargs = ["diff", f"{rev}..HEAD"]
+    elif args.rev:
+        gargs = ["diff", args.rev, "HEAD"]
+    if args.path:
+        gargs += ["--", resolve_path(args.path)]
+    r = git(gargs)
+    if r.returncode != 0:
+        print(r.stderr.strip(), file=sys.stderr)
+        return 1
+    print(r.stdout or "(no differences)")
+    return 0
+
+
+def cmd_search(args) -> int:
+    r = git([
+        "log", f"-n{args.limit}", "--date=short", "--pretty=format:%h %ad %s",
+        "-S" + args.text, "-p", "--", resolve_path(args.path) if args.path else "",
+    ])
+    out = r.stdout
+    if not out.strip():
+        print(f"(no recorded change added/removed '{args.text}')")
+        return 1
+    if not args.full:
+        # Keep the output compact: headers + matching hunks only.
+        lines = out.splitlines()
+        keep = []
+        for ln in lines:
+            if ln[:7].strip() and (" " in ln[7:9] if len(ln) > 9 else False) and len(ln) > 40:
+                keep.append(ln)
+            elif ln.startswith(("commit ", "Author:", "Date:")):
+                keep.append(ln)
+            elif ln.startswith(("+", "-")) and args.text.lower() in ln.lower():
+                keep.append(ln)
+            elif ln.startswith(("diff --git", "@@")):
+                keep.append(ln)
+        out = "\n".join(keep) if keep else out
+    print(out)
+    return 0
+
+
+def cmd_status(args) -> int:
+    r = git(["status", "--short"])
+    if not r.stdout.strip():
+        head = git(["log", "-1", "--date=iso-strict", "--pretty=format:%h %ad %s"]).stdout.strip()
+        print(f"clean — matches last snapshot: {head or '(no snapshot yet)'}")
+        return 0
+    print("drift since last snapshot (run `firm-config-snapshot` to record it):")
+    print(r.stdout.rstrip())
+    return 1
+
+
+def cmd_snapshot(args) -> int:
+    snap = "/usr/local/bin/firm-config-snapshot"
+    extra = ["--check"] if args.check else []
+    os.execv(snap, [snap, *extra])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Browse homelab config history (from firm-config-snapshot)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("log", help="recent snapshots or one file's history")
+    p.add_argument("path", nargs="?", default="")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--grep", default="")
+    p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("changes", help="snapshots that touched a file")
+    p.add_argument("path")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.set_defaults(func=cmd_changes)
+
+    p = sub.add_parser("show", help="show a snapshot or a file at a revision")
+    p.add_argument("rev")
+    p.add_argument("path", nargs="?", default="")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("diff", help="diff a snapshot (default: previous snapshot)")
+    p.add_argument("rev", nargs="?", default="")
+    p.add_argument("path", nargs="?", default="")
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("search", help="pickaxe: when did a string appear/disappear")
+    p.add_argument("text")
+    p.add_argument("--path", default="")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--full", action="store_true", help="full patch output")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("status", help="drift between live config and last snapshot")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("snapshot", help="record the live config now")
+    p.add_argument("--check", action="store_true")
+    p.set_defaults(func=cmd_snapshot)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

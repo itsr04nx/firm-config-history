@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Paperclip database backup rotation
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

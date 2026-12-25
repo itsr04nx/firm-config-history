@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Homelab alert ingest: Uptime Kuma + Netdata -> Paperclip alert tasks.
+
+Normalises monitoring alerts from Uptime Kuma webhooks and Netdata health
+notifications, de-duplicates them per target, suppresses alert storms and
+opens/updates a Paperclip task assigned to the IT Admin Agent.
+
+Listening port: 172.30.0.1:17175 (host gateway of the browser-net bridge).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, "/usr/local/lib")
+
+CONFIG_PATH = "/etc/homelab-alert-ingest/config.json"
+STATE_DIR = "/var/lib/homelab-alert-ingest"
+DB_PATH = os.path.join(STATE_DIR, "alerts.db")
+
+# Alert storms: if we would open more than STORM_MAX_NEW issues in
+# STORM_WINDOW_SEC, open one storm task and suppress the rest.
+STORM_WINDOW_SEC = 600
+STORM_MAX_NEW = 8
+# A repeated DOWN for the same target within this window is a comment, not a new task.
+DEDUPE_WINDOW_SEC = 6 * 3600
+# Project QuietOps (QUIETOPS-2026-12): longer dedupe for resource flaps & core parent outage suppression
+RESOURCE_DEDUPE_WINDOW_SEC = 12 * 3600
+CORE_PARENT_RE = re.compile(r"(authelia|redis|nginx|lldap)", re.IGNORECASE)
+_agent_status_cache = {"at": 0.0, "status": ""}
+WAKE_COOLDOWN_SEC = 1800
+RESOURCE_WAKE_COOLDOWN_SEC = 3600
+RESOURCE_TARGET_RE = re.compile(r"(cpu|load|ram|memory|swap|oom|disk)", re.IGNORECASE)
+
+CRITICAL_NAME_RE = re.compile(
+    r"(authelia|lldap|mailserver|nginx|paperclip|ai.?gateway|db.?explorer|"
+    r"jobs|dns|adguard|disk|ram|memory|oom|certificate|rootfs)",
+    re.IGNORECASE,
+)
+
+_lock = threading.Lock()
+_work: "queue.Queue[Dict[str, Any]]" = None  # type: ignore[assignment]
+
+
+def worker_loop() -> None:
+    while True:
+        alert = _work.get()
+        try:
+            result = handle_alert(alert)
+            log(f"handled {alert['source']}:{alert['target']} -> {result.get('action')} {result.get('issue', '')}")
+        except Exception:  # noqa: BLE001
+            log("worker error:\n" + traceback.format_exc())
+            try:
+                fallback_email(
+                    f"[ALERT] {alert['severity']} · {alert['target']} · {alert['status']}",
+                    issue_markdown(alert, created=True),
+                )
+            except Exception:  # noqa: BLE001
+                log("fallback email also failed")
+        finally:
+            _work.task_done()
+
+
+# --------------------------------------------------------------------------- #
+# config / helpers
+# --------------------------------------------------------------------------- #
+def load_config() -> Dict[str, Any]:
+    cfg = {
+        "paperclip_url": "http://172.30.0.7:3100",
+        "company_id": "3686b526-37c3-493b-957b-722b30270cef",
+        "assignee_agent_id": "10902e7e-4f6c-4536-8cd4-50a4cc71be84",
+        "origin_user": "rohan",
+        "token_file": "/etc/homelab-alert-ingest/token",
+        "listen_host": "172.30.0.1",
+        "listen_port": 17175,
+        "email_fallback": True,
+        "email_to": "it-admin-agent@rohan.run.place",
+    }
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+CFG = load_config()
+
+
+def read_token() -> str:
+    try:
+        with open(CFG["token_file"], "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"{ts} {msg}", flush=True)
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS alerts (
+                dedupe_key     TEXT PRIMARY KEY,
+                source         TEXT NOT NULL,
+                target         TEXT NOT NULL,
+                severity       TEXT NOT NULL,
+                issue_id       TEXT,
+                issue_ident    TEXT,
+                opened_at      REAL NOT NULL,
+                last_event_at  REAL NOT NULL,
+                last_status    TEXT NOT NULL,
+                event_count    INTEGER NOT NULL DEFAULT 1,
+                narrative      TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        for col_sql in (
+            "ALTER TABLE alerts ADD COLUMN last_wake_at REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE alerts ADD COLUMN recovery_woken INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(col_sql)
+            except Exception:
+                pass
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                at          REAL NOT NULL,
+                source      TEXT,
+                target      TEXT,
+                status      TEXT,
+                action      TEXT,
+                issue_ident TEXT,
+                detail      TEXT
+            )
+            """
+        )
+
+
+def paperclip(method: str, path: str, body: Optional[dict] = None) -> Any:
+    url = CFG["paperclip_url"].rstrip("/") + path
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Host": "paperclip",
+        "remote-user": CFG["origin_user"],
+        "remote-email": f"{CFG['origin_user']}@rohan.run.place",
+        "remote-name": CFG["origin_user"],
+        "remote-groups": "admins",
+        "Origin": "https://paperclip.rohan.run.place",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else {}
+
+
+def fallback_email(subject: str, body: str) -> None:
+    """Last-resort delivery if Paperclip is unreachable."""
+    if not CFG.get("email_fallback"):
+        return
+    try:
+        import firm_mail_lib as fml  # type: ignore
+
+        mail_cfg = fml.load_config()
+        agent = {
+            "id": "alert-ingest",
+            "name": "Homelab Monitoring",
+            "_mailbox": "admin@rohan.run.place",
+            "title": "Automated Monitoring",
+        }
+        fml.send_and_record_email(
+            mail_cfg,
+            agent,
+            [CFG["email_to"]],
+            subject,
+            body,
+        )
+        log(f"fallback email sent: {subject}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"fallback email FAILED: {exc}")
+
+
+def record_event(source: str, target: str, status: str, action: str, ident: str = "", detail: str = "") -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO events (at, source, target, status, action, issue_ident, detail) VALUES (?,?,?,?,?,?,?)",
+            (time.time(), source, target, status, action, ident, detail[:4000]),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# normalisation
+# --------------------------------------------------------------------------- #
+def severity_for(source: str, status: str, target: str) -> str:
+    status = (status or "").upper()
+    if status in ("UP", "CLEAR"):
+        return "recovery"
+    if status in ("PENDING", "MAINTENANCE", "UNDEFINED", "UNINITIALIZED", "REMOVED"):
+        return "info"
+    base = "SEV-2"
+    if source == "uptime-kuma" and status in ("DOWN", "0"):
+        base = "SEV-1" if CRITICAL_NAME_RE.search(target) else "SEV-2"
+    if source == "netdata":
+        if status == "CRITICAL":
+            base = "SEV-1" if CRITICAL_NAME_RE.search(target) else "SEV-2"
+        elif status == "WARNING":
+            base = "SEV-3"
+    return base
+
+
+KUMA_STATUS = {0: "DOWN", 1: "UP", 2: "PENDING", 3: "MAINTENANCE"}
+
+
+def normalise_kuma(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    monitor = payload.get("monitor") or {}
+    hb = payload.get("heartbeat") or {}
+    if not monitor or not hb:
+        return None
+    name = monitor.get("name") or f"monitor-{monitor.get('id')}"
+    status = KUMA_STATUS.get(hb.get("status"), str(hb.get("status")))
+    url = monitor.get("url") or ""
+    if monitor.get("type") == "port":
+        url = f"{monitor.get('hostname', '')}:{monitor.get('port', '')}"
+    details = []
+    if hb.get("msg"):
+        details.append(f"- **Probe result**: `{hb.get('msg')}`")
+    if hb.get("time"):
+        details.append(f"- **Checked at**: `{hb.get('time')}`")
+    if hb.get("duration") is not None:
+        details.append(f"- **Duration (ms)**: `{hb.get('duration')}`")
+    if hb.get("important"):
+        details.append("- **Important**: yes (retry threshold reached)")
+    return {
+        "source": "uptime-kuma",
+        "target": name,
+        "target_id": str(monitor.get("id")),
+        "url": url,
+        "monitor_type": monitor.get("type"),
+        "status": status,
+        "severity": severity_for("uptime-kuma", status, name),
+        "message": payload.get("msg") or hb.get("msg") or f"{name} is {status}",
+        "details": details,
+        "raw": payload,
+    }
+
+
+def normalise_netdata(form: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
+    def g(k: str, default: str = "") -> str:
+        return (form.get(k) or [default])[0]
+
+    host = g("host", "a1")
+    alarm = g("alarm", "unknown_alarm")
+    chart = g("chart", "")
+    status = g("status", "WARNING").upper()
+    target = f"{host} · {alarm}"
+    details = [
+        f"- **Host**: `{host}`",
+        f"- **Alarm**: `{alarm}`",
+        f"- **Status**: `{status}`",
+    ]
+    for key, label in (
+        ("chart", "Chart"),
+        ("family", "Family"),
+        ("info", "Detail"),
+        ("duration", "Duration"),
+        ("value_string", "Threshold"),
+        ("goto_url", "Dashboard"),
+        ("source", "Alarm source"),
+    ):
+        val = g(key)
+        if val:
+            details.append(f"- **{label}**: `{val}`")
+    return {
+        "source": "netdata",
+        "target": target,
+        "target_id": f"{chart}|{alarm}",
+        "url": g("goto_url"),
+        "monitor_type": "netdata-alarm",
+        "status": status,
+        "severity": severity_for("netdata", status, target),
+        "message": g("info") or f"Netdata {status}: {alarm} on {host}",
+        "details": details,
+        "raw": form,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Paperclip task creation
+# --------------------------------------------------------------------------- #
+def issue_markdown(alert: Dict[str, Any], created: bool) -> str:
+    lines = [
+        f"**Monitoring alert** ({alert['source']}) — automated intake by `homelab-alert-ingest`.",
+        "",
+        f"### {alert['severity']} · {alert['target']} · {alert['status']}",
+        "",
+        f"- **Source**: `{alert['source']}`",
+        f"- **Target**: `{alert['target']}`",
+        f"- **Status**: `{alert['status']}`",
+        f"- **Severity (auto-assessed)**: `{alert['severity']}`",
+    ]
+    if alert.get("url"):
+        lines.append(f"- **Endpoint**: {alert['url']}")
+    lines.extend(alert.get("details") or [])
+    lines += [
+        "",
+        "### Required handling (IT Admin Agent)",
+        "1. Verify independently — never trust the alert alone; probe the target and inspect container/unit state, logs and recent changes.",
+        "2. Remediate within your authority matrix (`7-ai-agents/alerting-and-incident-response.md`).",
+        "3. Convert this task into an incident: rename to `INCIDENT (<SEV>): <short title>`, record one ETA email, write details to `Memory/incidents/<INC-ID>.md`, and add/update a summary row in `Memory/incidents.md`.",
+        "4. Email the ETA and the final resolution/RCA to `it-alerts@rohan.run.place`.",
+        "5. Escalate to a human admin if the fix needs an approval-gated change or two attempts fail.",
+        "",
+        f"Machine-readable alert JSON:",
+        "```json",
+        json.dumps(alert.get("raw"), indent=2, default=str)[:4000],
+        "```",
+    ]
+    return "\n".join(lines)
+
+
+def create_issue(alert: Dict[str, Any]) -> Tuple[str, str]:
+    title = f"[ALERT] {alert['severity']} · {alert['target']} · {alert['status']}"[:180]
+    priority = "high" if alert["severity"] == "SEV-1" else ("medium" if alert["severity"] == "SEV-2" else "low")
+    body = {
+        "title": title,
+        "description": issue_markdown(alert, created=True),
+        "assigneeAgentId": CFG["assignee_agent_id"],
+        "status": "todo",
+        "priority": priority,
+    }
+    created = paperclip("POST", f"/api/companies/{CFG['company_id']}/issues", body)
+    issue_id = created["id"]
+    ident = created.get("identifier") or ""
+    if _assignee_is_paused():
+        log(f"QuietOps: assignee paused — skipped wake for {ident}")
+        return issue_id, ident
+    try:
+        paperclip(
+            "POST",
+            f"/api/agents/{CFG['assignee_agent_id']}/heartbeat/invoke",
+            {"contextSnapshot": {"issueId": issue_id, "taskId": issue_id, "wakeReason": "monitoring_alert"}},
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"heartbeat invoke failed for {ident}: {exc}")
+    return issue_id, ident
+
+
+def comment_issue(issue_id: str, body: str, wake: bool = True) -> None:
+    paperclip("POST", f"/api/issues/{issue_id}/comments", {"body": body})
+    if not wake or _assignee_is_paused():
+        if wake:
+            log(f"QuietOps: assignee paused — skipped follow-up wake for {issue_id}")
+        return
+    try:
+        paperclip(
+            "POST",
+            f"/api/agents/{CFG['assignee_agent_id']}/heartbeat/invoke",
+            {"contextSnapshot": {"issueId": issue_id, "taskId": issue_id, "wakeReason": "monitoring_followup"}},
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"heartbeat invoke (comment) failed: {exc}")
+
+
+def _assignee_is_paused() -> bool:
+    now = time.time()
+    if now - _agent_status_cache["at"] > 60:
+        try:
+            a = paperclip("GET", f"/api/agents/{CFG['assignee_agent_id']}")
+            _agent_status_cache["status"] = (a.get("status") or "").lower()
+            _agent_status_cache["at"] = now
+        except Exception:
+            pass
+    return _agent_status_cache["status"] == "paused"
+
+
+def _find_open_core_parent(target: str) -> Optional[sqlite3.Row]:
+    if CORE_PARENT_RE.search(target or ""):
+        return None
+    cutoff = time.time() - DEDUPE_WINDOW_SEC
+    with db() as conn:
+        for r in conn.execute(
+            "SELECT * FROM alerts WHERE source='uptime-kuma' AND opened_at >= ? AND last_status IN ('DOWN','CRITICAL') AND issue_id IS NOT NULL ORDER BY opened_at ASC",
+            (cutoff,),
+        ).fetchall():
+            if CORE_PARENT_RE.search(r["target"] or ""):
+                return r
+    return None
+
+
+def new_issues_in_window(seconds: int = STORM_WINDOW_SEC) -> int:
+    cutoff = time.time() - seconds
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE action = 'created' AND at >= ?", (cutoff,)
+        ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def handle_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
+    key = f"{alert['source']}:{alert['target_id']}"
+    now = time.time()
+    status = alert["status"].upper()
+
+    with _lock:
+        with db() as conn:
+            row = conn.execute("SELECT * FROM alerts WHERE dedupe_key = ?", (key,)).fetchone()
+
+        if status in ("UP", "CLEAR"):
+            if not row:
+                return {"ok": True, "action": "ignored-recovery-no-open-alert", "target": alert["target"]}
+            body = (
+                f"### Recovery detected — {alert['target']}\n\n"
+                f"- **Source**: `{alert['source']}`\n"
+                f"- **Status**: `{alert['status']}`\n"
+                + "\n".join(alert.get("details") or [])
+                + "\n\nVerify the service is genuinely healthy, then close this incident with a short "
+                "resolution note and send the final RCA email to `it-alerts@rohan.run.place`."
+            )
+            should_wake_rec = int(row["recovery_woken"] or 0) == 0
+            try:
+                comment_issue(row["issue_id"], body, wake=should_wake_rec)
+            except Exception as exc:  # noqa: BLE001
+                log(f"recovery comment failed: {exc}")
+            with db() as conn:
+                conn.execute(
+                    "UPDATE alerts SET last_event_at = ?, last_status = ?, event_count = event_count + 1, recovery_woken = 1, last_wake_at = CASE WHEN ? THEN ? ELSE last_wake_at END WHERE dedupe_key = ?",
+                    (now, status, 1 if should_wake_rec else 0, now, key),
+                )
+            record_event(alert["source"], alert["target"], status, "recovery-comment", row["issue_ident"])
+            return {"ok": True, "action": "recovery-comment", "issue": row["issue_ident"]}
+
+        if status in ("PENDING", "MAINTENANCE", "UNDEFINED", "UNINITIALIZED", "REMOVED"):
+            return {"ok": True, "action": "ignored-transitional", "status": status}
+
+        # Down / WARNING / CRITICAL
+        win = RESOURCE_DEDUPE_WINDOW_SEC if RESOURCE_TARGET_RE.search(alert["target"]) else DEDUPE_WINDOW_SEC
+        if row and (now - float(row["opened_at"])) <= win and row["issue_id"]:
+            body = (
+                f"### Repeat alert — {alert['target']} still `{alert['status']}`\n\n"
+                f"- **Source**: `{alert['source']}`\n"
+                f"- **Events for this incident**: {int(row['event_count']) + 1}\n"
+                + "\n".join(alert.get("details") or [])
+                + "\n\nContinue remediation; do not re-create the incident."
+            )
+            cooldown = RESOURCE_WAKE_COOLDOWN_SEC if RESOURCE_TARGET_RE.search(alert["target"]) else WAKE_COOLDOWN_SEC
+            last_wake = float(row["last_wake_at"] or row["opened_at"] or 0)
+            should_wake_rep = (now - last_wake) >= cooldown
+            try:
+                comment_issue(row["issue_id"], body, wake=should_wake_rep)
+            except Exception as exc:  # noqa: BLE001
+                log(f"repeat comment failed: {exc}")
+            with db() as conn:
+                conn.execute(
+                    "UPDATE alerts SET last_event_at = ?, last_status = ?, event_count = event_count + 1, recovery_woken = 0, last_wake_at = CASE WHEN ? THEN ? ELSE last_wake_at END WHERE dedupe_key = ?",
+                    (now, status, 1 if should_wake_rep else 0, now, key),
+                )
+            record_event(alert["source"], alert["target"], status, "repeat-comment", row["issue_ident"])
+            return {"ok": True, "action": "repeat-comment", "issue": row["issue_ident"]}
+
+        # Dependency suppression (core auth/ingress/redis outage collapses downstream Kuma DOWNs)
+        if alert["source"] == "uptime-kuma" and status in ("DOWN", "CRITICAL"):
+            parent = _find_open_core_parent(alert["target"])
+            if parent:
+                pbody = f"### Correlated downstream alert — {alert['target']} (`{status}`)\n\nCollapsed onto open core parent outage **{parent['issue_ident']}** (`{parent['target']}`).\n" + "\n".join(alert.get("details") or [])
+                try:
+                    comment_issue(parent["issue_id"], pbody, wake=False)
+                except Exception as exc:
+                    log(f"parent collapse comment failed: {exc}")
+                record_event(alert["source"], alert["target"], status, "parent-collapsed", parent["issue_ident"], f"parent={parent['target']}")
+                return {"ok": True, "action": "parent-collapsed", "issue": parent["issue_ident"]}
+
+        # Storm guard
+        if new_issues_in_window() >= STORM_MAX_NEW:
+            if row and row["issue_id"]:
+                record_event(alert["source"], alert["target"], status, "storm-suppressed", row["issue_ident"])
+                return {"ok": True, "action": "storm-suppressed", "issue": row["issue_ident"]}
+            storm = dict(alert)
+            storm["target"] = "ALERT STORM"
+            storm["severity"] = "SEV-2"
+            storm["details"] = alert.get("details", []) + [
+                f"- **Storm guard**: more than {STORM_MAX_NEW} new alert tasks in {STORM_WINDOW_SEC // 60} min; "
+                "further alerts are suppressed and only commented here."
+            ]
+            issue_id, ident = create_issue(storm)
+            with db() as conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO alerts
+                       (dedupe_key, source, target, severity, issue_id, issue_ident, opened_at,
+                        last_event_at, last_status, event_count, narrative)
+                       VALUES (?,?,?,?,?,?,?,?,?,1,?)""",
+                    (key, alert["source"], alert["target"], storm["severity"], issue_id, ident,
+                     now, now, status, "alert storm guard"),
+                )
+            record_event(alert["source"], alert["target"], status, "created", ident, "storm guard")
+            return {"ok": True, "action": "storm-task-created", "issue": ident}
+
+        issue_id, ident = create_issue(alert)
+        with db() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO alerts
+                   (dedupe_key, source, target, severity, issue_id, issue_ident, opened_at,
+                    last_event_at, last_status, event_count, narrative)
+                   VALUES (?,?,?,?,?,?,?,?,?,1,?)""",
+                (key, alert["source"], alert["target"], alert["severity"], issue_id, ident,
+                 now, now, status, alert.get("message", "")[:400]),
+            )
+        record_event(alert["source"], alert["target"], status, "created", ident, alert.get("message", ""))
+        return {"ok": True, "action": "created", "issue": ident}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    server_version = "homelab-alert-ingest/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        log(f"{self.address_string()} {fmt % args}")
+
+    def _send(self, code: int, payload: Any) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _authorised(self) -> bool:
+        expected = read_token()
+        if not expected:
+            return True
+        return (self.headers.get("X-Alert-Token") or "") == expected
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/health":
+            self._send(200, {"status": "ok", "service": "homelab-alert-ingest", "time": time.time(),
+                             "open_alerts": self._open_count()})
+            return
+        if path == "/alerts":
+            with db() as conn:
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM alerts ORDER BY last_event_at DESC LIMIT 50")]
+            self._send(200, {"alerts": rows})
+            return
+        self._send(404, {"error": "not found"})
+
+    @staticmethod
+    def _open_count() -> int:
+        cutoff = time.time() - DEDUPE_WINDOW_SEC
+        with db() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM alerts WHERE opened_at >= ?", (cutoff,)).fetchone()
+        return int(row["n"] if row else 0)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urllib.parse.urlparse(self.path).path
+        if not self._authorised():
+            self._send(401, {"error": "bad token"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if path == "/hooks/kuma":
+                payload = json.loads(raw.decode("utf-8") or "{}")
+                alert = normalise_kuma(payload)
+            elif path == "/hooks/netdata":
+                if "json" in ctype:
+                    data = json.loads(raw.decode("utf-8") or "{}")
+                    form = {k: [str(v)] for k, v in data.items() if not isinstance(v, (dict, list))}
+                else:
+                    form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+                alert = normalise_netdata(form)
+            else:
+                self._send(404, {"error": "not found"})
+                return
+            if alert is None:
+                self._send(400, {"error": "unrecognised payload"})
+                return
+            # Hand off to the serialised worker so Kuma/Netdata never block on Paperclip.
+            _work.put(alert)
+            self._send(200, {"ok": True, "queued": True, "target": alert["target"],
+                             "severity": alert["severity"], "status": alert["status"]})
+        except Exception as exc:  # noqa: BLE001
+            log("handler error:\n" + traceback.format_exc())
+            self._send(500, {"error": str(exc)})
+
+
+def main() -> None:
+    global _work
+    init_db()
+    _work = queue.Queue()
+    threading.Thread(target=worker_loop, name="alert-worker", daemon=True).start()
+    host = CFG["listen_host"]
+    port = int(CFG["listen_port"])
+    server = ThreadingHTTPServer((host, port), Handler)
+    log(f"homelab-alert-ingest listening on http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

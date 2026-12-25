@@ -1,0 +1,8 @@
+[Unit]
+Description=Prune Paperclip database backups (24h/7d/4w retention)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/paperclip-backup-rotate.py
+Nice=10
+IOSchedulingClass=idle

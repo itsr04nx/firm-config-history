@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenCode API Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/Workspace
+Environment=HOME=/home/ubuntu
+Environment=PATH=/opt/opencode/bin:/home/ubuntu/.opencode/bin:/home/ubuntu/.local/node/bin:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/opencode/bin/opencode serve --service --port 4096 --hostname 0.0.0.0
+Restart=always
+RestartSec=5
+MemoryHigh=1G
+MemoryMax=1536M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

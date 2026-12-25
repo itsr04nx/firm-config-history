@@ -1,0 +1,26 @@
+[Unit]
+Description=Persistent OpenCode v2.4.4 Daemon for Paperclip Agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=paperclip
+Group=paperclip
+WorkingDirectory=/home/paperclip/workspaces
+Environment=HOME=/home/paperclip
+Environment=XDG_CONFIG_HOME=/home/paperclip/.config
+Environment=XDG_DATA_HOME=/home/paperclip/.local/share
+Environment=PATH=/opt/opencode/bin:/usr/local/bin:/usr/bin:/bin
+Environment=OPENCODE_CONFIG_CONTENT={"permission":"allow"}
+EnvironmentFile=/etc/opencode-paperclip-serve.env
+ExecStart=/opt/opencode/bin/opencode serve --service --port 4097 --hostname 127.0.0.1
+Restart=always
+RestartSec=3
+MemoryHigh=1536M
+MemoryMax=2560M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

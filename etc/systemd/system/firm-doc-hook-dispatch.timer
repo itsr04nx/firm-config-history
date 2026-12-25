@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically dispatch debounced firm-doc-hook commits to Paperclip
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=1m
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

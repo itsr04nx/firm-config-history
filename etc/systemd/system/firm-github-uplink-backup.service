@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Secret-Guarded GitHub Uplink Backup (all 15 firm repos)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/firm-github-uplink-backup --skip-mirror-sync
+StandardOutput=journal
+StandardError=journal

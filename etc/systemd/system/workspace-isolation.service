@@ -1,0 +1,12 @@
+[Unit]
+Description=Workspace Air-Gap Isolation for Docker browser-net
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apply-workspace-isolation.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

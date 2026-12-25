@@ -1,0 +1,6 @@
+[Unit]
+Description=Incremental Firm Graphify AST Knowledge Graph Rebuild
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-graphify-build

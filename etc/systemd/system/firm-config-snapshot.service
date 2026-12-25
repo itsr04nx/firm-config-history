@@ -1,0 +1,9 @@
+[Unit]
+Description=Snapshot homelab config into local git history
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-config-snapshot
+Nice=10
+IOSchedulingClass=idle

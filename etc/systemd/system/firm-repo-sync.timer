@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Homelab Code Mirror Sync (every 15 min)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+Unit=firm-repo-sync.service
+
+[Install]
+WantedBy=timers.target

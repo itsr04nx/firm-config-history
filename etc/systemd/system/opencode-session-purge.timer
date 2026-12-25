@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily purge of OpenCode archived sessions older than 10 days
+
+[Timer]
+OnCalendar=*-*-* 04:15:00 UTC
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

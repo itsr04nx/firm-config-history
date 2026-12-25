@@ -1,0 +1,31 @@
+## Firm critical config audit rules (managed by firm-config-audit)
+## Query: sudo ausearch -k firm_critical_config -i
+##        firm-config-audit recent --hours 24
+## Watch content writes and attribute/ownership changes on critical host configs.
+
+# Authelia / nginx / access control
+-w /home/ubuntu/Workspace/authelia/nginx/default.conf -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/authelia/config/configuration.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/authelia/docker-compose.yml -p wa -k firm_critical_config
+
+# Compose / network / service configs
+-w /home/ubuntu/Workspace/browser/docker-compose.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/browser/squid/squid.conf -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/paperclip/docker-compose.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/ai-gateway/docker-compose.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/uptime-kuma/docker-compose.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/portainer/docker-compose.yml -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/browser/netdata/netdata.conf -p wa -k firm_critical_config
+-w /home/ubuntu/Workspace/browser/netdata/health_alarm_notify.conf -p wa -k firm_critical_config
+
+# Host systemd, sudoers, OpenCode service credential, Docker daemon
+-w /etc/systemd/system -p wa -k firm_critical_config
+-w /usr/local/bin -p wa -k firm_critical_config
+-w /etc/sudoers -p wa -k firm_critical_config
+-w /etc/sudoers.d -p wa -k firm_critical_config
+-w /etc/docker/daemon.json -p wa -k firm_critical_config
+-w /home/ubuntu/.config/opencode/service.json -p wa -k firm_critical_config
+
+# Audit configuration itself
+-w /etc/audit/auditd.conf -p wa -k firm_critical_config
+-w /etc/audit/rules.d -p wa -k firm_critical_config

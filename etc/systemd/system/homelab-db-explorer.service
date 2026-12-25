@@ -1,0 +1,21 @@
+[Unit]
+Description=Homelab Firm DB Explorer & DBA Control Plane
+Requires=network.target
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/ubuntu/Workspace/db-explorer
+Environment=DB_EXPLORER_BIND=0.0.0.0
+Environment=DB_EXPLORER_PORT=17174
+Environment=DB_EXPLORER_DATA_DIR=/home/ubuntu/Workspace/db-explorer/data
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/db-explorer/app.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

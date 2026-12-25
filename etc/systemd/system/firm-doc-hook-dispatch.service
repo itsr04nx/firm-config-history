@@ -1,0 +1,9 @@
+[Unit]
+Description=Dispatch debounced firm-doc-hook commits to Paperclip agents
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-doc-hook dispatch
+StandardOutput=journal
+StandardError=journal

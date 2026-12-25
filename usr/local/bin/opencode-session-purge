@@ -1,0 +1,77 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/usr/bin/env python3
+"""Delete OpenCode sessions that have been archived for more than RETENTION_DAYS."""
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_PATH = os.environ.get("OPENCODE_SERVICE_JSON", "/home/ubuntu/.config/opencode/service.json")
+BASE_URL = os.environ.get("OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
+RETENTION_DAYS = int(os.environ.get("OPENCODE_PURGE_RETENTION_DAYS", "10"))
+DRY_RUN = "--dry-run" in sys.argv
+
+
+def main():
+    with open(CONFIG_PATH) as f:
+        password =<REDACTED>
+    auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
+
+    def request(method, path):
+        req = urllib.request.Request(f"{BASE_URL}{path}", method=method, headers={"Authorization": auth})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                return resp.status, (json.loads(body) if body else None)
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and method == "DELETE":
+                return 404, None
+            raise
+
+    now_ms = int(time.time() * 1000)
+    retention_ms = RETENTION_DAYS * 86400 * 1000
+    deleted = 0
+    eligible = 0
+    archived_total = 0
+    cursor = None
+
+    while True:
+        query = {"archived": "true", "limit": "100"}
+        if cursor:
+            query["cursor"] = cursor
+        status, data = request("GET", "/api/session?" + urllib.parse.urlencode(query))
+        if status != 200 or not isinstance(data, dict):
+            raise RuntimeError(f"unexpected list response status={status}")
+        sessions = data.get("data") or []
+        archived_total += len(sessions)
+        for session in sessions:
+            sid = session.get("id")
+            archived_at = (session.get("time") or {}).get("archived")
+            if not sid or not archived_at:
+                continue
+            age_ms = now_ms - archived_at
+            if age_ms < retention_ms:
+                continue
+            eligible += 1
+            if DRY_RUN:
+                print(f"DRY-RUN would delete {sid} ({session.get('title')!r}), archived {(age_ms / 86400000):.2f} days ago")
+                continue
+            dstatus, _ = request("DELETE", f"/api/session/{urllib.parse.quote(sid)}")
+            if dstatus in (200, 204, 404):
+                deleted += 1
+                print(f"Deleted {sid} ({session.get('title')!r}), archived {(age_ms / 86400000):.2f} days ago")
+            else:
+                print(f"WARN failed to delete {sid}: status={dstatus}")
+        cursor = (data.get("cursor") or {}).get("next")
+        if not cursor:
+            break
+
+    print(f"opencode-session-purge: archived={archived_total} eligible={eligible} deleted={deleted} dry_run={DRY_RUN}")
+
+
+if __name__ == "__main__":
+    main()

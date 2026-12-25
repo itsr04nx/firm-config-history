@@ -1,0 +1,219 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/usr/bin/env python3
+"""Daily secret-guarded backup of all 15 firm repositories to GitHub uplink (itsr04nx/*).
+
+- Existing public uplinks (`a1-brain` -> itsr04nx/a1-brain, `run-ui` -> r04nx/run-ui) push to `origin`.
+- All other 13 internal firm repos are created/pushed strictly as **PRIVATE** repos under `itsr04nx/<repo-id>`.
+- Secret scanner checks every tracked text file before pushing; repos with real secret hits are SKIPPED & logged (never pushed, values never printed!).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+sys.path.insert(0, "/home/ubuntu/Workspace/repo-explorer")
+from repo_explorer.config import REPOS_REGISTRY
+
+STATE_DIR = Path("/var/lib/firm-github-backup")
+LAST_RUN_JSON = STATE_DIR / "last-run.json"
+GH_USER = "ubuntu"
+GH_OWNER = "itsr04nx"
+EXISTING_PUBLIC_ORIGIN = {"a1-brain"}
+
+# High-confidence secret patterns (match name/rule only; NEVER print matched value!)
+SECRET_RULES:<REDACTED>
+    ("github_pat", re.compile(r"\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b")),
+    ("firm_key", re.compile(r"\bsk-firm-[0-9a-f]{24,}\b")),
+    ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----")),
+    ("aws_akid", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+]
+
+SKIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2",
+    ".ttf", ".otf", ".zip", ".gz", ".tar", ".pdf", ".db", ".sqlite", ".pyc",
+}
+
+
+def _run(cmd: List[str], env: Dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def _gh_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env["HOME"] = "/home/ubuntu"
+    env["GH_CONFIG_DIR"] = "/home/ubuntu/.config/gh"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "safe.directory"
+    env["GIT_CONFIG_VALUE_0"] = "*"
+    return env
+
+
+def _git_as_ubuntu(repo_path: str, *args: str, timeout: int = 90) -> subprocess.CompletedProcess:
+    return _run(
+        ["git", "-c", "safe.directory=*", "-c", "credential.helper=!gh auth git-credential", "-C", repo_path, *args],
+        env=_gh_env(),
+        timeout=timeout,
+    )
+
+
+def _scan_secrets(repo_path: str) -> List[Dict[str, str]]:
+    hits: List[Dict[str, str]] = []
+    r = _run(["git", "-c", "safe.directory=*", "-C", repo_path, "ls-files", "-z"], env=_gh_env(), timeout=30)
+    if r.returncode != 0:
+        return [{"file": "<ls-files-error>", "rule": r.stderr[:80]}]
+    for rel in r.stdout.split("\x00"):
+        if not rel:
+            continue
+        fp = Path(repo_path) / rel
+        if not fp.is_file() or fp.suffix.lower() in SKIP_EXTS:
+            continue
+        try:
+            if fp.stat().st_size > 1024 * 1024:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for rule_name, rx in SECRET_RULES:
+            if rx.search(txt):
+                hits.append({"file": rel, "rule": rule_name})
+                if len(hits) >= 12:
+                    return hits
+    return hits
+
+
+def _ensure_private_repo(rid: str, desc: str, dry_run: bool) -> Tuple[bool, str]:
+    full = f"{GH_OWNER}/{rid}"
+    chk = _run(["gh", "repo", "view", full, "--json", "name,visibility"], env=_gh_env(), timeout=20)
+    if chk.returncode == 0:
+        try:
+            info = json.loads(chk.stdout)
+            vis = info.get("visibility", "")
+            if vis != "PRIVATE":
+                return False, f"refusing: existing repo {full} is {vis}, not PRIVATE"
+            return True, f"exists:{vis}"
+        except Exception:
+            return True, "exists"
+    if dry_run:
+        return True, f"would_create_private:{full}"
+    cr = _run(
+        ["gh", "repo", "create", full, "--private", "--description", (desc or f"Private backup of {rid}")[:180]],
+        env=_gh_env(),
+        timeout=30,
+    )
+    if cr.returncode != 0:
+        return False, f"create_failed: {cr.stderr.strip()[:160]}"
+    return True, f"created_private:{full}"
+
+
+def _sync_repo(rcfg: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
+    rid = rcfg["id"]
+    rpath = rcfg.get("path", "")
+    rec: Dict[str, Any] = {"repo": rid, "path": rpath, "status": "pending", "mode": "", "branch": "", "note": ""}
+
+    if not rpath or not os.path.isdir(os.path.join(rpath, ".git")):
+        rec["status"] = "skipped"
+        rec["note"] = "no .git directory"
+        return rec
+
+    br = _run(["git", "-c", "safe.directory=*", "-C", rpath, "rev-parse", "--abbrev-ref", "HEAD"], env=_gh_env()).stdout.strip() or "main"
+    rec["branch"] = br
+
+    # 1. Secret guard scan
+    leaks = _scan_secrets(rpath)
+    if leaks:
+        rec["status"] = "blocked_secret"
+        rec["note"] = f"{len(leaks)} secret hit(s): " + ", ".join(f"{h['file']}[{h['rule']}]" for h in leaks[:5])
+        return rec
+
+    # 2. Existing public origin vs private uplink
+    if rid in EXISTING_PUBLIC_ORIGIN:
+        rec["mode"] = "public_origin"
+        remote_name = "origin"
+        rem_url = _run(["git", "-c", "safe.directory=*", "-C", rpath, "remote", "get-url", "origin"], env=_gh_env()).stdout.strip()
+        if not rem_url:
+            rec["status"] = "error"
+            rec["note"] = "missing origin remote"
+            return rec
+        if dry_run:
+            rec["status"] = "dry_run_ok"
+            rec["note"] = f"would push {br} -> {rem_url}"
+            return rec
+    else:
+        rec["mode"] = "private_uplink"
+        remote_name = "uplink"
+        ok, note = _ensure_private_repo(rid, rcfg.get("description", ""), dry_run)
+        if not ok:
+            rec["status"] = "error"
+            rec["note"] = note
+            return rec
+        target_url = f"https://github.com/{GH_OWNER}/{rid}.git"
+        if dry_run:
+            rec["status"] = "dry_run_ok"
+            rec["note"] = f"{note}; would push {br} -> {target_url}"
+            return rec
+        cur = _run(["git", "-c", "safe.directory=*", "-C", rpath, "remote", "get-url", "uplink"], env=_gh_env()).stdout.strip()
+        if not cur:
+            _run(["git", "-c", "safe.directory=*", "-C", rpath, "remote", "add", "uplink", target_url], env=_gh_env())
+        elif cur != target_url:
+            _run(["git", "-c", "safe.directory=*", "-C", rpath, "remote", "set-url", "uplink", target_url], env=_gh_env())
+
+    # 3. Push cleanly (never force-push!)
+    pr = _git_as_ubuntu(rpath, "push", remote_name, f"HEAD:refs/heads/{br}", timeout=90)
+    if pr.returncode == 0:
+        out_line = (pr.stderr or pr.stdout or "").strip().splitlines()
+        summary = out_line[-1][:140] if out_line else "ok"
+        rec["status"] = "ok"
+        rec["note"] = summary
+    else:
+        rec["status"] = "error"
+        rec["note"] = (pr.stderr or pr.stdout or "").strip().replace("\n", " ")[:200]
+    return rec
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--skip-mirror-sync", action="store_true")
+    args = ap.parse_args()
+
+    t0 = time.perf_counter()
+    if not args.dry_run and not args.skip_mirror_sync and os.path.isfile("/usr/local/bin/firm-repo-sync"):
+        _run(["/usr/local/bin/firm-repo-sync"], timeout=120)
+
+    results = []
+    for rcfg in REPOS_REGISTRY:
+        rec = _sync_repo(rcfg, dry_run=args.dry_run)
+        results.append(rec)
+        print(f"[{rec['status']:14s}] {rec['repo']:22s} ({rec['mode']}:{rec['branch']}) {rec['note']}", flush=True)
+
+    counts: Dict[str, int] = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+
+    report = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "dry_run": args.dry_run,
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "counts": counts,
+        "results": results,
+    }
+    if not args.dry_run:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        LAST_RUN_JSON.write_text(json.dumps(report, indent=2))
+    print("\nSUMMARY:", json.dumps(counts), f"took={report['duration_ms']}ms")
+
+
+if __name__ == "__main__":
+    main()

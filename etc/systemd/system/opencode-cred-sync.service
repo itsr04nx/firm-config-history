@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync OpenCode console credentials into the Paperclip container
+After=opencode.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/opencode-cred-sync.sh

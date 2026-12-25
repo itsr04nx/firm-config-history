@@ -1,0 +1,24 @@
+[Unit]
+Description=Rohan Homelab Alert Ingest (Uptime Kuma + Netdata -> Paperclip IT Admin Agent)
+After=network-online.target docker.service
+Wants=network-online.target
+Documentation=file:///home/ubuntu/Memory/7-ai-agents/alerting-and-incident-response.md
+
+[Service]
+Type=simple
+User=paperclip
+Group=paperclip
+ExecStart=/usr/local/bin/homelab-alert-ingest
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/lib/homelab-alert-ingest
+
+[Install]
+WantedBy=multi-user.target

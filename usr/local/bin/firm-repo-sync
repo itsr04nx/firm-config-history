@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""firm-repo-sync: keeps clean local git repos and secret-redacted mirrors up to date."""
+import datetime, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+MIRROR_ROOT = Path("/var/lib/firm-repo-mirrors")
+GITIGNORE_CONTENT = """__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.bak
+*.bak*
+*.pre-*
+.env
+.env.*
+data/
+logs/
+*.log
+*.key
+*.pem
+*.crt
+"""
+
+REDACT_RX = [
+    re.compile(r"(?i)^(\s*[\w.-]*(?:password|passwd|pass|pw|secret|token|api[_-]?key|private[_-]?key|client[_-]?secret|encryption[_-]?key)[\w.-]*\s*[:=]\s*)(.+)$"),
+    re.compile(r"(?i)^(\s*DEFAULT_API_KEY\s*=\s*)(.+)$"),
+    re.compile(r"(?i)^(\s*PORTAINER_ADMIN_PASS\s*=\s*)(.+)$"),
+    re.compile(r"(?i)^(\s*SECRET\s*=\s*)(.+)$"),
+]
+
+PURE_CODE_REPOS = [
+    ("/home/ubuntu/Workspace/db-explorer", "db-explorer", "Initial snapshot of Firm DB Explorer & DBA Control Plane"),
+    ("/home/ubuntu/Workspace/incident-viewer", "incident-viewer", "Initial snapshot of Firm Incident Viewer & Alert Explorer"),
+    ("/home/ubuntu/Workspace/jobs", "jobs", "Initial snapshot of Homelab Scheduled Jobs & Audit UI"),
+    ("/home/ubuntu/Workspace/myai", "myai", "Initial snapshot of MyAI Firm Copilot web application"),
+    ("/home/ubuntu/Workspace/firm-site", "firm-site", "Initial commit of firm.rohan.run.place public website"),
+    ("/home/ubuntu/Workspace/browser/gateway", "browser-gateway", "Initial snapshot of Browser Gateway, MyApps, Docs & Gotos portal"),
+    ("/home/ubuntu/Workspace/browser/agent-driver", "agent-driver", "Initial snapshot of Browser Agent Driver & automation scripts"),
+]
+
+def run_git(repo: Path, *args, check=True):
+    return subprocess.run(
+        ["git", "-c", "user.name=Rohan", "-c", "user.email=rohan@rohan.run.place", "-c", f"safe.directory={repo}", "-C", str(repo), *args],
+        capture_output=True, text=True, check=check
+    )
+
+def redact_text(txt: str) -> str:
+    out = []
+    for line in txt.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        eol = line[len(body):]
+        new = body
+        for rx in REDACT_RX:
+            if rx.search(new) and "os.getenv" not in new and "os.environ" not in new and "headers" not in new.lower():
+                new = rx.sub(r"\1\"<redacted>\"", new)
+        out.append(new + eol)
+    return "".join(out)
+
+def ensure_pure_repo(path_str: str, name: str, msg: str):
+    p = Path(path_str)
+    if not p.is_dir():
+        return
+    gi = p / ".gitignore"
+    if not gi.exists():
+        gi.write_text(GITIGNORE_CONTENT, encoding="utf-8")
+    if not (p / ".git").exists():
+        run_git(p, "init", "-b", "main")
+        run_git(p, "config", "user.name", "Rohan")
+        run_git(p, "config", "user.email", "rohan@rohan.run.place")
+        run_git(p, "add", "-A")
+        st = run_git(p, "status", "--porcelain")
+        if st.stdout.strip():
+            run_git(p, "commit", "-m", msg)
+        print(f"[pure] initialized {name}")
+    else:
+        print(f"[pure] exists {name}")
+
+def copy_clean_file(src: Path, dst: Path, redact=False):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if redact and src.suffix.lower() in (".py", ".conf", ".yml", ".yaml", ".sh", ".env", ".txt", ".json", ".html", ".js", ".css", ""):
+        try:
+            txt = src.read_text(encoding="utf-8")
+            dst.write_text(redact_text(txt), encoding="utf-8")
+            return
+        except UnicodeDecodeError:
+            pass
+    shutil.copy2(src, dst)
+
+def sync_mirror(mirror_name: str, builder_fn):
+    repo = MIRROR_ROOT / mirror_name
+    repo.mkdir(parents=True, exist_ok=True)
+    if not (repo / ".git").exists():
+        run_git(repo, "init", "-b", "main")
+        run_git(repo, "config", "user.name", "Rohan")
+        run_git(repo, "config", "user.email", "rohan@rohan.run.place")
+    # Clean everything except .git
+    for item in repo.iterdir():
+        if item.name == ".git":
+            continue
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    builder_fn(repo)
+    run_git(repo, "add", "-A")
+    st = run_git(repo, "status", "--porcelain")
+    if st.stdout.strip():
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        has_head = run_git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode == 0
+        msg = f"sync({mirror_name}): mirror production code ({ts})" if has_head else f"Initial mirror of {mirror_name}"
+        run_git(repo, "commit", "-m", msg)
+        print(f"[mirror] committed {mirror_name}")
+    else:
+        print(f"[mirror] {mirror_name} up to date")
+
+def build_ai_gateway(dst: Path):
+    # Fetch live micro-1:/home/ubuntu/ai-gateway excluding data/.env/__pycache__
+    tar_cmd = [
+        "ssh", "-o", "ConnectTimeout=5", "ubuntu@100.100.224.19",
+        "tar -C /home/ubuntu/ai-gateway --exclude=data --exclude=.env --exclude=__pycache__ --exclude=*.bak* -cf - ."
+    ]
+    p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p2 = subprocess.run(["tar", "-C", str(dst), "-xf", "-"], stdin=p1.stdout, capture_output=True, text=True)
+    p1.stdout.close()
+    rc1 = p1.wait()
+    if rc1 != 0 or p2.returncode != 0:
+        # Fallback to local copy on a1 if micro-1 unreachable
+        src = Path("/home/ubuntu/Workspace/ai-gateway")
+        if src.is_dir():
+            for root, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d not in ("data", "__pycache__")]
+                for fn in files:
+                    if ".bak" in fn or fn.startswith(".env"):
+                        continue
+                    sp = Path(root) / fn
+                    copy_clean_file(sp, dst / sp.relative_to(src), redact=True)
+
+def build_authelia_portal(dst: Path):
+    base = Path("/home/ubuntu/Workspace/authelia")
+    for rel in ["lldap_sso_bridge.py", "lldap_index.html", "docker-compose.yml", "start.sh", "nginx/default.conf"]:
+        sp = base / rel
+        if sp.is_file():
+            copy_clean_file(sp, dst / rel, redact=True)
+    for sub in ["nginx/portal", "nginx/errors", "nginx/snippets"]:
+        sp_dir = base / sub
+        if not sp_dir.is_dir():
+            continue
+        for root, dirs, files in os.walk(sp_dir):
+            dirs[:] = [d for d in dirs if d not in ("avatars", "__pycache__")]
+            for fn in files:
+                if ".bak" in fn or ".pre-" in fn:
+                    continue
+                sp = Path(root) / fn
+                copy_clean_file(sp, dst / sp.relative_to(base), redact=True)
+
+def build_dns_utils(dst: Path):
+    src = Path("/home/ubuntu/Workspace/utils")
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "data")]
+        for fn in files:
+            if ".bak" in fn:
+                continue
+            sp = Path(root) / fn
+            copy_clean_file(sp, dst / sp.relative_to(src), redact=True)
+
+if __name__ == "__main__":
+    for path_str, name, msg in PURE_CODE_REPOS:
+        ensure_pure_repo(path_str, name, msg)
+    MIRROR_ROOT.mkdir(parents=True, exist_ok=True)
+    sync_mirror("ai-gateway", build_ai_gateway)
+    sync_mirror("authelia-sso-portal", build_authelia_portal)
+    sync_mirror("homelab-dns-utils", build_dns_utils)

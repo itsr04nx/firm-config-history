@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Zero-key firm-wide Web Search CLI backed by Internal Hub / Firm AI Gateway (DeepSeek Search)."""
+import argparse, getpass, json, os, sys, urllib.error, urllib.request
+
+ENDPOINTS = (
+    os.getenv("FIRM_SEARCH_URL"),
+    "http://172.30.0.4:8080/api/search",
+    "http://100.100.224.19:4000/v1/tools/search",
+)
+
+def main():
+    p = argparse.ArgumentParser(description="Search the web internally (no API key needed)")
+    p.add_argument("query", help="Search query (1-128 chars; supports site:, after:, exact quotes)")
+    p.add_argument("-n", "--count", type=int, default=8, help="Number of results (1-50)")
+    p.add_argument("-q", "--question", default="", help="Original question for reranking")
+    p.add_argument("--content", action="store_true", help="Include full page text")
+    p.add_argument("--json", action="store_true", help="Print raw JSON output")
+    args = p.parse_args()
+
+    payload = {"query": args.query, "count": args.count, "need_content": args.content}
+    if args.question:
+        payload["ori_question"] = args.question
+    body = json.dumps(payload).encode()
+    caller = os.getenv("PAPERCLIP_AGENT_ID") or getpass.getuser()
+
+    last_err = None
+    data = None
+    for ep in ENDPOINTS:
+        if not ep:
+            continue
+        try:
+            req = urllib.request.Request(
+                ep, data=body, method="POST",
+                headers={"Content-Type": "application/json", "X-Caller-Name": caller},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = json.loads(r.read().decode())
+                break
+        except Exception as e:
+            last_err = e
+    if data is None:
+        raise SystemExit(f"firm-search error: {last_err}")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+
+    for idx, item in enumerate(data.get("results") or [], 1):
+        print(f"{idx}. {item.get('title', '')} [score={item.get('rerank_score', 0):.2f}]")
+        print(f"   URL: {item.get('url', '')}")
+        snip = item.get("summary") or item.get("snippet") or ""
+        if snip:
+            print(f"   {snip}")
+        if args.content and item.get("content"):
+            print(f"   --- CONTENT ---\n{item['content'][:2000]}\n")
+
+if __name__ == "__main__":
+    main()

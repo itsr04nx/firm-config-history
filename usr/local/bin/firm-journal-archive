@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# firm-journal-archive — preserve journald evidence before any cleanup.
+#
+# The 2026-12-14 01:45 ingress outage lost its journal evidence because a disk
+# cleanup ran `journalctl --vacuum-size=200M` during the incident window. Run
+# this BEFORE pruning, vacuuming, pruning containers, or rebooting.
+#
+# Usage:
+#   firm-journal-archive --since "2026-12-14 01:30" --until "2026-12-14 02:40" \
+#       --label INC-2026-12-14-03
+#   firm-journal-archive                 # whole current boot
+#
+# Output: /var/lib/firm-journal-evidence/<label>.<timestamp>.log.gz (root:paperclip 0640)
+
+set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+
+OUT_DIR=/var/lib/firm-journal-evidence
+SINCE=""
+UNTIL=""
+LABEL="journal"
+ORIG_ARGS=("$@")
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --since) SINCE="$2"; shift 2 ;;
+    --until) UNTIL="$2"; shift 2 ;;
+    --label|--incident) LABEL="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) echo "firm-journal-archive: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo -n "$0" "${ORIG_ARGS[@]}"
+fi
+
+mkdir -p "$OUT_DIR"
+chown root:paperclip "$OUT_DIR" 2>/dev/null || true
+chmod 0750 "$OUT_DIR"
+
+safe_label=$(printf '%s' "$LABEL" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-80)
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+out="$OUT_DIR/${safe_label}.${ts}.log.gz"
+tmp=$(mktemp /tmp/journal-archive.XXXXXX)
+
+args=(--no-pager -o short-iso-precise)
+[ -n "$SINCE" ] && args+=(--since "$SINCE")
+[ -n "$UNTIL" ] && args+=(--until "$UNTIL")
+if ! journalctl "${args[@]}" > "$tmp" 2>/dev/null; then
+  # `--until` in the future is harmless, but an empty selection is not an error.
+  :
+fi
+
+lines=$(wc -l < "$tmp")
+gzip -c "$tmp" > "$out"
+rm -f "$tmp"
+chmod 0640 "$out"
+chown root:paperclip "$out" 2>/dev/null || true
+
+if [ ! -s "$out" ] || [ "$lines" -eq 0 ]; then
+  echo "firm-journal-archive: no entries for since='${SINCE:-boot}' until='${UNTIL:-now}'" >&2
+  rm -f "$out"
+  exit 1
+fi
+echo "$out ($lines lines)"

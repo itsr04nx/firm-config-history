@@ -1,0 +1,23 @@
+[Unit]
+Description=Homelab Firm AI Copilot (myai.rohan.run.place)
+Requires=network.target
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Environment=GIT_CONFIG_COUNT=1
+Environment=GIT_CONFIG_KEY_0=safe.directory
+Environment=GIT_CONFIG_VALUE_0=*
+Type=simple
+User=root
+WorkingDirectory=/home/ubuntu/Workspace/myai
+Environment=MYAI_BIND=0.0.0.0
+Environment=MYAI_PORT=17177
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/myai/app.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

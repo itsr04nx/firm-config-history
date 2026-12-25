@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""firm-incident-mail — send a polished corporate HTML incident email.
+
+Built for the IT Admin Agent (and any other firm agent) to notify human
+administrators with an ETA, a status update, an escalation or a resolution/RCA.
+
+Examples
+--------
+ETA / acknowledgement:
+  firm-incident-mail eta \\
+    --incident ROH-142 --title "Authelia SSO unavailable" --severity SEV-1 \\
+    --detected "2026-12-13 10:42 UTC" --eta "11:15 UTC" \\
+    --summary "SSO logins failing; container OOM-killed." \\
+    --impact "New logins fail for all apps" \\
+    --action "10:44 UTC — Confirmed exit code 137 via docker inspect" \\
+    --to it-alerts@rohan.run.place
+
+Resolution:
+  firm-incident-mail resolved \\
+    --incident ROH-142 --title "Authelia SSO unavailable" --status resolved \\
+    --root-cause "Container memory limit too low" \\
+    --evidence "auth.rohan.run.place/api/health returns OK" \\
+    --action "10:46 UTC — Raised limit and restarted authelia"
+
+Preview without sending:
+  firm-incident-mail eta --title "Test" --preview /tmp/incident.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+
+import firm_incident_template as tpl  # noqa: E402
+import firm_incident_threads as thr  # noqa: E402
+import firm_mail_lib as fml  # noqa: E402
+
+DEFAULT_TO = "it-alerts@rohan.run.place"
+KINDS = ("eta", "update", "resolved", "escalation")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="firm-incident-mail", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("kind", nargs="?", default=None, choices=KINDS,
+                   help="Email intent (not needed with --thread-status/--list-threads)")
+    p.add_argument("--incident", default="", help="Incident/ticket ID, e.g. ROH-142 or INC-2026-12-13-01")
+    p.add_argument("--title", required=False, default="", help="Incident title")
+    p.add_argument("--severity", default="SEV-2", choices=["SEV-1", "SEV-2", "SEV-3", "SEV-4"])
+    p.add_argument("--status", default="", help="investigating|identified|monitoring|mitigated|resolved|escalated")
+    p.add_argument("--detected", default="", help="Detection timestamp (UTC)")
+    p.add_argument("--acknowledged", default="", help="Acknowledgement timestamp (UTC)")
+    p.add_argument("--eta", default="", help="ETA / next-update promise (UTC)")
+    p.add_argument("--summary", default="", help="One or two sentence executive summary")
+    p.add_argument("--impact", action="append", default=[], help="Impact bullet (repeatable)")
+    p.add_argument("--action", action="append", default=[], help="Action taken, in order (repeatable)")
+    p.add_argument("--root-cause", default="", help="Root cause narrative (resolution mail)")
+    p.add_argument("--evidence", action="append", default=[], help="Verification evidence bullet (repeatable)")
+    p.add_argument("--next-step", action="append", default=[], help="Follow-up bullet (repeatable)")
+    p.add_argument("--issue-url", default="", help="Paperclip incident URL for the CTA button")
+    p.add_argument("--environment", default="", help='Environment label for the details table, e.g. "Production · a1 · micro-1 · micro-2"')
+    p.add_argument("--source", default="", help='Detection source for the details table, e.g. "Uptime Kuma (Authelia SSO monitor)"')
+    p.add_argument("--to", default=DEFAULT_TO, help=f"Recipient(s), comma separated (default {DEFAULT_TO})")
+    p.add_argument("--cc", default="", help="Optional Cc recipient(s)")
+    p.add_argument("--as", dest="as_agent", default=os.environ.get("PAPERCLIP_AGENT_ID", ""),
+                   help="Sending agent (email|slug|id); defaults to PAPERCLIP_AGENT_ID")
+    p.add_argument("--subject", default="", help="Override the auto-generated subject")
+    p.add_argument("--preview", default="", help="Write the HTML to this path instead of sending")
+    p.add_argument("--html-out", default="", help="Also write a copy of the HTML here when sending")
+    p.add_argument("--dry-run", action="store_true", help="Render and print details, but do not send")
+    # --- threading / duplicate control -------------------------------------
+    p.add_argument("--thread-key", default="",
+                   help="Explicit thread key (binds mails that use different IDs, e.g. ROH-122 vs INC-2026-12-14-13)")
+    p.add_argument("--thread-alias", action="append", default=[],
+                   help="Additional ID that should resolve to this thread (repeatable)")
+    p.add_argument("--no-thread", action="store_true",
+                   help="Send as a standalone mail (no In-Reply-To, no duplicate suppression)")
+    p.add_argument("--force", action="store_true",
+                   help="Bypass duplicate/cooldown suppression (still threads)")
+    p.add_argument("--cooldown-minutes", type=int, default=None,
+                   help="Override the same-kind cooldown window in minutes (0 disables it)")
+    p.add_argument("--thread-status", action="store_true",
+                   help="Print the thread ledger for this incident and exit")
+    p.add_argument("--list-threads", action="store_true",
+                   help="List recent incident threads and exit")
+    return p
+
+
+def default_status(kind: str) -> str:
+    return {
+        "eta": "investigating",
+        "update": "monitoring",
+        "resolved": "resolved",
+        "escalation": "escalated",
+    }[kind]
+
+
+def build_subject(args: argparse.Namespace) -> str:
+    if args.subject:
+        return args.subject
+    ident = f" [{args.incident}]" if args.incident else ""
+    prefix = {
+        "eta": f"[{args.severity}] Incident acknowledged — ETA inside",
+        "update": f"[{args.severity}] Incident update",
+        "resolved": f"[RESOLVED]{ident}",
+        "escalation": f"[ESCALATION] Human action required",
+    }[args.kind]
+    title = args.title.strip() or "Homelab incident"
+    if args.kind == "resolved":
+        return f"{prefix} {title}"[:200]
+    if args.kind == "escalation":
+        return f"{prefix} — {title}"[:200]
+    return f"{prefix}{ident} — {title}"[:200]
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    # Host users (ubuntu/admin) cannot read the firm-mail credentials; re-exec as the
+    # paperclip service account so host and agent invocations behave identically.
+    if not os.access("/etc/firm-mail/config.json", os.R_OK) and os.geteuid() != 0:
+        try:
+            os.execvp("sudo", ["sudo", "-n", "-u", "paperclip", sys.executable, *sys.argv])
+        except OSError:
+            pass
+
+    # --- thread ledger inspection (no mail is rendered or sent) -------------
+    if args.thread_status or args.list_threads:
+        conn = thr.connect()
+        try:
+            if args.list_threads:
+                rows = thr.recent(conn, limit=50)
+                if not rows:
+                    print("(no incident threads recorded yet)")
+                for row in rows:
+                    print(thr.describe(conn, row["incident_key"]))
+                    print()
+            else:
+                key = args.thread_key or thr.normalize_key(args.incident, args.title)
+                print(thr.describe(conn, key))
+        finally:
+            conn.close()
+        return 0
+
+    if not args.kind:
+        print("firm-incident-mail: a kind is required (eta|update|resolved|escalation)",
+              file=sys.stderr)
+        return 2
+    # A bare ETA/resolution mail is worse than none: require the substance.
+    if args.kind in ("eta", "resolved", "escalation"):
+        missing = []
+        if not args.title.strip():
+            missing.append("--title")
+        if not args.summary.strip():
+            missing.append("--summary")
+        if args.kind == "eta" and not args.eta.strip():
+            missing.append("--eta")
+        if args.kind == "resolved" and not args.root_cause.strip():
+            missing.append("--root-cause")
+        if not args.action:
+            missing.append("--action (at least one)")
+        if missing:
+            print("firm-incident-mail: refusing to send an empty-looking "
+                  f"{args.kind} email; missing {', '.join(missing)}", file=sys.stderr)
+            return 2
+    recipients = [a.strip() for a in args.to.split(",") if a.strip()]
+    cc = [a.strip() for a in args.cc.split(",") if a.strip()]
+    status = (args.status or default_status(args.kind)).lower()
+
+    plain, html = tpl.render(
+        kind=args.kind,
+        incident_id=args.incident,
+        title=args.title or "Homelab incident",
+        severity=args.severity,
+        status=status,
+        detected=args.detected,
+        acknowledged=args.acknowledged,
+        eta=args.eta,
+        summary=args.summary,
+        impact=args.impact,
+        actions=args.action,
+        root_cause=args.root_cause,
+        evidence=args.evidence,
+        next_steps=args.next_step,
+        issue_url=args.issue_url,
+        recipients=", ".join(recipients + cc),
+        agent_name=os.environ.get("FIRM_INCIDENT_SENDER_NAME", "IT Admin Agent"),
+        agent_role=os.environ.get("FIRM_INCIDENT_SENDER_ROLE", "IT Administration & Incident Response"),
+        agent_email=os.environ.get("FIRM_INCIDENT_SENDER_EMAIL", "it-admin-agent@rohan.run.place"),
+        environment=args.environment,
+        source=args.source,
+    )
+    subject = build_subject(args)
+
+    # --- thread + duplicate decision ---------------------------------------
+    thread: dict = {
+        "key": "",
+        "decision": "root",
+        "reason": "threading disabled",
+        "in_reply_to": "",
+        "references": [],
+    }
+    thread_conn = None
+    if not args.no_thread:
+        thread_conn = thr.connect()
+        key = args.thread_key or thr.normalize_key(args.incident, args.title)
+        fp = thr.fingerprint(
+            kind=args.kind,
+            severity=args.severity,
+            status=status,
+            title=args.title,
+            summary=args.summary,
+            root_cause=args.root_cause,
+            eta=args.eta,
+            actions=args.action,
+            evidence=args.evidence,
+        )
+        for alias in args.thread_alias:
+            thr.add_alias(thread_conn, alias, thr.resolve_key(thread_conn, key))
+        # Join ROH-xxx / INC-YYYY-MM-DD-NN pairs from the incidents index so a
+        # ticket and its incident record share one mail thread.
+        try:
+            counterpart = thr.counterpart_from_index(key)
+            if counterpart:
+                key = thr.link(thread_conn, key, counterpart)
+        except Exception:
+            pass
+        thread = thr.plan(
+            thread_conn, key, args.kind, fp,
+            cooldown_minutes=args.cooldown_minutes,
+        )
+        thread["fingerprint"] = fp
+        if thread["decision"] == "suppress" and not args.force:
+            thread_conn.commit()
+            thread_conn.close()
+            print(f"suppressed: {thread['reason']}")
+            print(f"thread    : {thread['key']} (use --force to send anyway, "
+                  f"--thread-status to inspect)")
+            return 0
+        if args.kind=="escalation" and os.environ.get("QUIETOPS_ALLOW_FORCE_ESCALATION")!="1":
+            import time as _t
+            _cnt=thread_conn.execute("SELECT COUNT(*) FROM incident_send WHERE incident_key=? AND kind='escalation' AND sent_at>=?",(thread.get("key") or key,_t.time()-86400)).fetchone()[0]
+            if _cnt>=2:
+                thread_conn.close();print(f"suppressed(QuietOps): {_cnt} escalations in 24h");return 0
+        if thread["decision"] == "suppress" and args.force:
+            thread["decision"] = "reply" if thread["in_reply_to"] else "root"
+            thread["reason"] = "forced past duplicate suppression"
+        if thread["decision"] == "reply" and not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"[:200]
+
+    if args.preview:
+        with open(args.preview, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        print(f"preview written: {args.preview}")
+        if not args.dry_run and not args.as_agent:
+            return 0
+
+    if args.dry_run:
+        print(f"subject : {subject}")
+        print(f"to      : {', '.join(recipients)}")
+        print(f"cc      : {', '.join(cc)}")
+        print(f"status  : {status} · severity {args.severity} · kind {args.kind}")
+        print(f"thread  : {thread['decision']} · {thread['reason']}")
+        if thread.get("key"):
+            print(f"thread-key : {thread['key']}  (dry run — nothing recorded)")
+        if thread.get("in_reply_to"):
+            print(f"in-reply-to: {thread['in_reply_to']}")
+            print(f"references : {' '.join(thread.get('references') or [])}")
+        print("--- plain text alternative ---")
+        print(plain)
+        if thread_conn is not None:
+            thread_conn.close()
+        return 0
+
+    cfg = fml.load_config()
+    hint = args.as_agent or "it-admin-agent"
+    agent = fml.resolve_agent_identity(cfg, hint)
+    result = fml.send_and_record_email(
+        cfg,
+        agent,
+        recipients,
+        subject,
+        html,
+        cc_addrs=cc or None,
+        in_reply_to=(thread.get("in_reply_to") or None) if thread["decision"] == "reply" else None,
+        references=(thread.get("references") or None) if thread["decision"] == "reply" else None,
+        is_html=True,
+        plain_text=plain,
+    )
+    msg_id = (result or {}).get("message_id", "")
+    if thread_conn is not None:
+        try:
+            thr.record(
+                thread_conn,
+                key=thread["key"],
+                kind=args.kind,
+                severity=args.severity,
+                status=status,
+                fp=thread.get("fingerprint", ""),
+                message_id=msg_id,
+                subject=subject,
+                recipients=", ".join(recipients + cc),
+                used_reply=(thread["decision"] == "reply"),
+            )
+        finally:
+            thread_conn.close()
+    if args.html_out:
+        with open(args.html_out, "w", encoding="utf-8") as fh:
+            fh.write(html)
+    print(f"sent: {subject}")
+    print(f"thread: {thread['decision']} · {thread['reason']}")
+    print(f"to: {', '.join(recipients)}  message-id: {msg_id}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001
+        print(f"firm-incident-mail failed: {exc}", file=sys.stderr)
+        sys.exit(1)

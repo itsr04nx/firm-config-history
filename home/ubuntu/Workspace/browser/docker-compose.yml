@@ -1,0 +1,183 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+services:
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      CONTAINERS: 1
+      POST: 1
+      NETWORKS: 1
+      VOLUMES: 1
+      IMAGES: 1
+      EXEC: 1
+      INFO: 1
+      VERSION: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      control-net:
+        ipv4_address: 172.33.0.2
+
+  adguard:
+    image: adguard/adguardhome:latest
+    container_name: adguard
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - /home/ubuntu/Workspace/browser/adguard/conf:/opt/adguardhome/conf
+      - /home/ubuntu/Workspace/browser/adguard/work:/opt/adguardhome/work
+    networks:
+      browser-net:
+        ipv4_address: 172.30.0.5
+      egress-net:
+        ipv4_address: 172.32.0.2
+
+  squid:
+    image: ubuntu/squid:latest
+    container_name: squid
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - /home/ubuntu/Workspace/browser/squid/squid.conf:/etc/squid/squid.conf:ro
+      - /home/ubuntu/Workspace/browser/squid/blocked_domains.txt:/etc/squid/blocked_domains.txt:ro
+      - /home/ubuntu/Workspace/browser/squid/categories:/etc/squid/categories:ro
+      - /home/ubuntu/Workspace/browser/squid/errors:/etc/squid/errors:ro
+      - /home/ubuntu/Workspace/browser/squid/users:/etc/squid/users:ro
+      - /home/ubuntu/Workspace/browser/squid/logs:/var/log/squid
+      - /home/ubuntu/Workspace/browser/squid/cache:/var/spool/squid
+    networks:
+      browser-net:
+        ipv4_address: 172.30.0.3
+      egress-net:
+        ipv4_address: 172.32.0.3
+    depends_on:
+      - adguard
+
+  browser-gateway:
+    build: ./gateway
+    container_name: browser-gateway
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
+    restart: unless-stopped
+    environment:
+      AUTHELIA_URL: http://authelia:9091
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      MAX_SESSIONS: "3"
+      FF_IMAGE: lscr.io/linuxserver/firefox:latest
+      NGINX_IP: "172.30.0.2"
+      GATEWAY_IP: "172.30.0.4"
+      PROFILES_DIR: /home/ubuntu/Workspace/browser/profiles
+      SQUID_USERS_DIR: /home/ubuntu/Workspace/browser/squid/users
+      SQUID_BLOCKED_DOMAINS: /squid_blocked_domains.txt
+      DB_PATH: /data/gateway.db
+      IDLE_PAUSE_MINUTES: "20"
+      IDLE_STOP_MINUTES: "180"
+      ALLOWED_GROUPS: "admins,apps-all,ai-dev-core,browser"
+      ADMIN_TOKEN:<REDACTED>
+      ADGUARD_USER: ${ADGUARD_USER:-admin}
+      ADGUARD_PASS: <redacted>
+      SHARE_SECRET:<REDACTED>
+      SHARE_BASE_DOMAIN: share.rohan.run.place
+      SHARE_DEFAULT_TTL: "3600"
+      SHARE_MAX_TTL: "86400"
+      SHARE_ALLOWED_GROUPS: "admins,apps-all,ai-dev-core,browser,myapps"
+      SMTP_HOST: mailserver
+      SMTP_PORT: "587"
+      SMTP_USER: admin@rohan.run.place
+      SMTP_PASSWORD:<REDACTED>
+      SMTP_FROM: myapps@rohan.run.place
+      SMTP_FROM_NAME: MyApps Workspaces
+      SMTP_REPLY_TO: admin@rohan.run.place
+      TZ: Asia/Kolkata
+    volumes:
+      - /home/ubuntu/Workspace/browser/profiles:/home/ubuntu/Workspace/browser/profiles
+      - /home/ubuntu/Workspace/browser/squid/users:/home/ubuntu/Workspace/browser/squid/users
+      - /home/ubuntu/Workspace/browser/squid/blocked_domains.txt:/squid_blocked_domains.txt
+      - /home/ubuntu/Workspace/browser/data:/data
+      # Mount the whole gateway dir (not just app.py). A single-file bind mount
+      # pins the inode: editors that save via rename leave the container running
+      # stale code, and a restart silently reverts to whatever is on disk.
+      - /home/ubuntu/Workspace/browser/gateway:/app
+      - /home/ubuntu/Workspace/authelia/data/lldap:/lldap_data:rw
+      - /home/ubuntu/Memory:/docs:ro
+      - /home/ubuntu/Workspace/authelia/nginx/avatars:/avatars:ro
+      - /home/ubuntu/Workspace/run-ui:/run-ui:ro
+    networks:
+      control-net:
+        ipv4_address: 172.33.0.3
+      browser-net:
+        ipv4_address: 172.30.0.4
+      authelia_default:
+        ipv4_address: 172.18.0.9
+    depends_on:
+      - docker-socket-proxy
+      - adguard
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  netdata:
+    image: netdata/netdata:stable
+    container_name: netdata
+    hostname: rohan-cluster
+    pid: host
+    restart: unless-stopped
+    environment:
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      NETDATA_HOST_PREFIX: /host
+    cap_add:
+      - SYS_PTRACE
+      - SYS_ADMIN
+    security_opt:
+      - apparmor=unconfined
+    mem_limit: 384m
+    cpus: 0.5
+    volumes:
+      - ./netdata/netdata.conf:/etc/netdata/netdata.conf:ro
+      - ./netdata/health_alarm_notify.conf:/etc/netdata/health_alarm_notify.conf:ro
+      - ./netdata/health.d:/etc/netdata/health.d:ro
+      - ./netdata/msmtprc:/etc/msmtprc:ro
+      - netdata-lib:/var/lib/netdata
+      - netdata-cache:/var/cache/netdata
+      - /etc/passwd:/host/etc/passwd:ro
+      - /etc/group:/host/etc/group:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+    networks:
+      browser-net:
+        ipv4_address: 172.30.0.8
+      control-net:
+        ipv4_address: 172.33.0.4
+
+networks:
+  control-net:
+    external: true
+  browser-net:
+    external: true
+  browser-internal:
+    external: true
+  authelia_default:
+    external: true
+  egress-net:
+    external: true
+
+volumes:
+  netdata-lib:
+  netdata-cache:

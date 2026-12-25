@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic homelab config history snapshot
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=600
+AccuracySec=30
+
+[Install]
+WantedBy=timers.target

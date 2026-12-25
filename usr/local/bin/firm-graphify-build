@@ -1,0 +1,322 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/opt/graphify-venv/bin/python
+"""Build unified cross-repo Firm Knowledge Graph powered by open-source Graphify (graphifyy 0.9.x).
+
+Stages non-secret tracked files from all 15 repos (never pollutes repo working trees!),
+runs Graphify's deterministic Tree-sitter AST extractor per repo, merges with
+`graphify merge-graphs`, enriches with cross-repo entity edges (domains, ports,
+/api/ endpoints, systemd services, containers) from repo-explorer's index, clusters
+communities via Graphify's community detection, and exports graph.json + graph.html.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Set, Tuple
+
+import networkx as nx
+from networkx.readwrite import json_graph
+
+sys.path.insert(0, "/home/ubuntu/Workspace/repo-explorer")
+from repo_explorer.config import REPOS_REGISTRY
+
+OUT_DIR = Path(os.getenv("FIRM_GRAPHIFY_DIR", "/var/lib/firm-graphify"))
+STAGE_DIR = OUT_DIR / "stage"
+MERGED_JSON = OUT_DIR / "graph.json"
+GRAPH_HTML = OUT_DIR / "graph.html"
+META_JSON = OUT_DIR / "meta.json"
+INTEL_DB = Path("/var/lib/firm-code-intel/index.db")
+GRAPHIFY_BIN = "/opt/graphify-venv/bin/graphify"
+
+SKIP_PARTS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", "graphify-out"}
+SECRET_PATS =<REDACTED>
+    ".env", ".env.*", "*.key", "*.pem", "*.crt", "*.p12", "*.pfx",
+    "id_rsa*", "id_ed25519*", "*secret*", "*credential*", "*password*",
+    "*oauth*token*", "*.db", "*.db-*", "*.sqlite*", "*.pyc",
+    "*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.ico",
+    "*.woff*", "*.ttf", "*.otf", "*.zip", "*.tar*", "*.gz", "*.pdf",
+    "*.min.js", "*.min.css", "*.svg",
+)
+
+
+def _skip(rel: str) -> bool:
+    parts = rel.replace("\\", "/").split("/")
+    if any(p in SKIP_PARTS for p in parts[:-1]):
+        return True
+    name = parts[-1].lower()
+    if name in ("auth.json", "secrets.json", "service.json", "token", "cookies.txt"):
+        return True
+    return any(fnmatch.fnmatch(name, pat) for pat in SECRET_PATS)
+
+
+def _tracked_files(rpath: str) -> List[str]:
+    r = subprocess.run(
+        ["git", "-c", "safe.directory=*", "-C", rpath, "ls-files", "-z"],
+        capture_output=True, timeout=20,
+    )
+    if r.returncode != 0:
+        return []
+    return [x.decode("utf-8", errors="ignore") for x in r.stdout.split(b"\x00") if x]
+
+
+def _stage_repo(rid: str, rpath: str) -> int:
+    dst = STAGE_DIR / rid
+    if dst.exists():
+        # Preserve graphify-out/cache across rebuilds for blazing incremental speed!
+        for child in list(dst.iterdir()):
+            if child.name == "graphify-out":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+    else:
+        dst.mkdir(parents=True, exist_ok=True)
+
+    count = 0
+    for rel in _tracked_files(rpath):
+        if _skip(rel):
+            continue
+        src_fp = Path(rpath) / rel
+        if not src_fp.is_file():
+            continue
+        try:
+            if src_fp.stat().st_size > 512 * 1024 or src_fp.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        dst_fp = dst / rel
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(src_fp, dst_fp)
+            count += 1
+        except OSError:
+            pass
+    return count
+
+
+def _enrich_cross_repo_edges(gdata: Dict[str, Any]) -> int:
+    """Inject lightweight cross-repo bridge nodes & edges from code_intel entities (domains, ports, endpoints, services, containers)."""
+    if not INTEL_DB.is_file():
+        return 0
+    nodes = gdata.setdefault("nodes", [])
+    links = gdata.setdefault("links", gdata.setdefault("edges", []))
+    node_ids = {n.get("id") for n in nodes if n.get("id")}
+
+    # Map repo_id -> representative file/node IDs
+    repo_hub_ids: Dict[str, str] = {}
+    for r in REPOS_REGISTRY:
+        rid = r["id"]
+        hub = f"repo::{rid}"
+        if hub not in node_ids:
+            nodes.append({
+                "id": hub,
+                "label": rid,
+                "file_type": "repo",
+                "source_file": rid,
+                "source_repo": rid,
+            })
+            node_ids.add(hub)
+        repo_hub_ids[rid] = hub
+
+    # Connect top nodes in each repo to their repo hub
+    seen_repo_link: Set[Tuple[str, str]] = set()
+    for n in list(nodes):
+        nid = n.get("id", "")
+        if nid.startswith("repo::") or nid.startswith("entity::"):
+            continue
+        src_repo = n.get("source_repo") or n.get("repo") or ""
+        if not src_repo:
+            sf = str(n.get("source_file") or "")
+            if sf:
+                for rid in repo_hub_ids:
+                    if sf.startswith(rid + "/"):
+                        src_repo = rid
+                        break
+        if src_repo in repo_hub_ids and n.get("file_type") == "code":
+            # Only link file-level / major symbols lightly to avoid clutter
+            key = (repo_hub_ids[src_repo], nid)
+            if key not in seen_repo_link and str(n.get("label", "")).endswith((".py", ".js", ".ts", ".sh", ".md", ".conf")):
+                seen_repo_link.add(key)
+                links.append({
+                    "source": repo_hub_ids[src_repo],
+                    "target": nid,
+                    "relation": "contains_file",
+                    "confidence": "EXTRACTED",
+                })
+
+    added = 0
+    noisy = {"/api/health", "/api/me", "/api/chats", ":80", ":443", ":22", ":53"}
+    con = sqlite3.connect(f"file:{INTEL_DB}?mode=ro", uri=True, timeout=10.0)
+    try:
+        rows = con.execute(
+            "SELECT kind, value, GROUP_CONCAT(DISTINCT repo_id) AS repos "
+            "FROM entities "
+            "WHERE kind IN ('domain','port','service','container','endpoint') "
+            "GROUP BY kind, value HAVING COUNT(DISTINCT repo_id) >= 2 AND COUNT(DISTINCT repo_id) <= 10"
+        ).fetchall()
+        for kind, val, repos_csv in rows:
+            if val in noisy:
+                continue
+            ent_id = f"entity::{kind}:{val}"
+            if ent_id not in node_ids:
+                nodes.append({
+                    "id": ent_id,
+                    "label": f"{kind}:{val}",
+                    "file_type": "entity",
+                    "entity_kind": kind,
+                    "source_file": "cross-repo",
+                })
+                node_ids.add(ent_id)
+            for rid in sorted(set((repos_csv or "").split(","))):
+                if rid in repo_hub_ids:
+                    links.append({
+                        "source": repo_hub_ids[rid],
+                        "target": ent_id,
+                        "relation": f"uses_{kind}",
+                        "confidence": "EXTRACTED",
+                    })
+                    added += 1
+    finally:
+        con.close()
+    return added
+
+
+def main() -> None:
+    t0 = time.perf_counter()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    STAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+    repo_graphs: List[Path] = []
+    repo_stats: Dict[str, Any] = {}
+    for rcfg in REPOS_REGISTRY:
+        rid = rcfg["id"]
+        rpath = rcfg.get("path", "")
+        if not rpath or not os.path.isdir(os.path.join(rpath, ".git")):
+            continue
+        staged = _stage_repo(rid, rpath)
+        if staged == 0:
+            continue
+        sdir = STAGE_DIR / rid
+        r = subprocess.run(
+            [GRAPHIFY_BIN, "update", str(sdir), "--no-cluster", "--force"],
+            capture_output=True, text=True, timeout=90,
+        )
+        gout = sdir / "graphify-out" / "graph.json"
+        if gout.is_file():
+            # Tag source_repo onto every node for clean cross-repo attribution
+            try:
+                gd = json.loads(gout.read_text())
+                for n in gd.get("nodes", []):
+                    n["source_repo"] = rid
+                gout.write_text(json.dumps(gd))
+                repo_graphs.append(gout)
+                repo_stats[rid] = {"files": staged, "nodes": len(gd.get("nodes", [])), "edges": len(gd.get("links", gd.get("edges", [])))}
+            except Exception as exc:
+                print(f"WARN {rid}: {exc}", flush=True)
+        else:
+            print(f"WARN {rid}: no graph.json (rc={r.returncode}) {r.stderr[-180:]}", flush=True)
+
+    if not repo_graphs:
+        raise RuntimeError("No repo graphs built")
+
+    tmp_merged = OUT_DIR / "merged_raw.json"
+    cmd = [GRAPHIFY_BIN, "merge-graphs", *[str(p) for p in repo_graphs], "--out", str(tmp_merged)]
+    mr = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if mr.returncode != 0 or not tmp_merged.is_file():
+        raise RuntimeError(f"merge-graphs failed: {mr.stderr[-400:]}")
+
+    gdata = json.loads(tmp_merged.read_text())
+    cross_edges = _enrich_cross_repo_edges(gdata)
+
+    # Convert to NetworkX graph and run Graphify's native community clustering!
+    if "edges" in gdata and "links" not in gdata:
+        gdata["links"] = gdata.pop("edges")
+    try:
+        G = json_graph.node_link_graph(gdata, edges="links")
+    except TypeError:
+        G = json_graph.node_link_graph(gdata)
+
+    from graphify.cluster import cluster, label_communities_by_hub, cohesion_score, members_by_community
+    from graphify.export import generate_html
+
+    grouped_comms: Dict[Any, List[str]] = {}
+    node_to_comm: Dict[str, Any] = {}
+    labels_map: Dict[Any, str] = {}
+    try:
+        raw_c = cluster(G)
+        if isinstance(raw_c, dict) and raw_c:
+            sample_val = next(iter(raw_c.values()))
+            if isinstance(sample_val, list):
+                grouped_comms = raw_c
+                for cid, members in raw_c.items():
+                    for nid in members:
+                        node_to_comm[nid] = cid
+            else:
+                node_to_comm = raw_c
+                for nid, cid in raw_c.items():
+                    grouped_comms.setdefault(cid, []).append(nid)
+            try:
+                labels_map = label_communities_by_hub(G, grouped_comms)
+            except Exception:
+                labels_map = {cid: f"Community {cid}" for cid in grouped_comms}
+            for nid, cid in node_to_comm.items():
+                if nid in G.nodes:
+                    G.nodes[nid]["community"] = cid
+                    if cid in labels_map:
+                        G.nodes[nid]["community_label"] = labels_map[cid]
+    except Exception as exc:
+        print(f"WARN cluster: {exc}", flush=True)
+
+    # Re-serialize cleanly
+    try:
+        out_data = json_graph.node_link_data(G, edges="links")
+    except TypeError:
+        out_data = json_graph.node_link_data(G)
+    out_data["directed"] = bool(G.is_directed())
+    out_data["multigraph"] = bool(G.is_multigraph())
+    out_data["community_labels"] = {str(k): v for k, v in labels_map.items()}
+    MERGED_JSON.write_text(json.dumps(out_data))
+
+    # Build interactive Graphify HTML visualization (best-effort; capped safely for huge graphs)
+    html_ok = False
+    try:
+        generate_html(G, grouped_comms, str(GRAPH_HTML), community_labels=labels_map)
+        html_ok = GRAPH_HTML.is_file()
+    except TypeError:
+        try:
+            generate_html(G, grouped_comms, str(GRAPH_HTML))
+            html_ok = GRAPH_HTML.is_file()
+        except Exception as exc2:
+            print(f"WARN html fallback: {exc2}", flush=True)
+    except Exception as exc:
+        print(f"WARN html: {exc}", flush=True)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    meta = {
+        "engine": "graphifyy",
+        "version": __import__("importlib.metadata").metadata.version("graphifyy"),
+        "repos": len(repo_stats),
+        "nodes": G.number_of_nodes(),
+        "edges": G.number_of_edges(),
+        "cross_repo_edges": cross_edges,
+        "communities": len(grouped_comms),
+        "html_ready": html_ok,
+        "build_ms": elapsed_ms,
+        "updated_at": time.time(),
+        "repo_stats": repo_stats,
+    }
+    META_JSON.write_text(json.dumps(meta, indent=2))
+    print(json.dumps(meta))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,289 @@
+# NOTE: secrets in this mirror are redacted by firm-config-snapshot
+#!/usr/bin/env python3
+"""firm-config-audit — inspect auditd events for critical homelab configs.
+
+Reads the audit log written by auditd rule key `firm_critical_config` (installed
+by /etc/audit/rules.d/firm-critical-config.rules) and prints a compact,
+time-sorted view with local Unix identity + best-effort LLDAP identity.
+
+Usage:
+  firm-config-audit recent [--hours 24] [--path SUBSTR] [--limit 200] [--json]
+  firm-config-audit who PATH [--hours 168] [--json]
+  firm-config-audit rules
+
+Run as root, or as a user with sudo -n access (the script re-execs via sudo).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pwd
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+AUDIT_LOG = Path("/var/log/audit/audit.log")
+LLDAP_DB = Path("/home/ubuntu/Workspace/authelia/data/lldap/users.db")
+RULES_FILE = Path("/etc/audit/rules.d/firm-critical-config.rules")
+KEY = "firm_critical_config"
+LOCAL_TO_LLDAP = {"paperclip": "svc-paperclip"}
+
+FIELD_RE = re.compile(r'(?:^|[\s\x1d\x1e])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|\S+)')
+MSG_RE = re.compile(r"msg=audit\((\d+)(?:\.\d+)?:(\d+)\):")
+
+
+def ensure_root() -> None:
+    if os.geteuid() == 0:
+        return
+    try:
+        os.execvp("sudo", ["sudo", "-n", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    except FileNotFoundError:
+        print("firm-config-audit: must be run as root", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def unquote(v: str) -> str:
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return v[1:-1]
+    return v
+
+
+def parse_fields(line: str) -> Dict[str, str]:
+    fields: Dict[str, str] = {}
+    for m in FIELD_RE.finditer(line):
+        k, v = m.group(1), unquote(m.group(2))
+        fields.setdefault(k, v)
+    return fields
+
+
+def load_lldap() -> Dict[str, Dict[str, str]]:
+    out: Dict[str, Dict[str, str]] = {}
+    if not LLDAP_DB.is_file():
+        return out
+    try:
+        con = sqlite3.connect(f"file:{LLDAP_DB}?mode=ro", uri=True)
+        for uid, email, name in con.execute("select user_id, email, display_name from users"):
+            out[str(uid).lower()] = {"email": email or "", "name": name or ""}
+        con.close()
+    except Exception:
+        return {}
+    return out
+
+
+def uid_name(uid: str | None) -> str:
+    if not uid or uid == "4294967295":
+        return "unset"
+    try:
+        n = int(uid)
+        if n == 4294967295:
+            return "unset"
+        return pwd.getpwuid(n).pw_name
+    except Exception:
+        return str(uid)
+
+
+def lldap_label(local: str, lldap: Dict[str, Dict[str, str]]) -> str:
+    key = LOCAL_TO_LLDAP.get(local, local).lower()
+    row = lldap.get(key)
+    if row:
+        return f"{row.get('name') or key} <{row.get('email') or ''}>"
+    return "not-in-LLDAP"
+
+
+def live_env_tags(pid: str | None) -> str:
+    """Best-effort: only works if the audited process is still alive."""
+    if not pid or not pid.isdigit():
+        return ""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except Exception:
+        return ""
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    tags = []
+    if env.get("OPENCODE_SESSION_ID"):
+        tags.append(f"opencode_session={env['OPENCODE_SESSION_ID']}")
+    if env.get("PAPERCLIP_RUN_ID"):
+        tags.append(f"paperclip_run={env['PAPERCLIP_RUN_ID']}")
+    if env.get("PAPERCLIP_AGENT_NAME"):
+        tags.append(f"paperclip_agent={env['PAPERCLIP_AGENT_NAME']}")
+    return " ".join(tags)
+
+
+def decode_proctitle(raw: str | None) -> str:
+    if not raw:
+        return ""
+    if re.fullmatch(r"[0-9A-Fa-f]+", raw) and len(raw) % 2 == 0:
+        try:
+            return bytes.fromhex(raw).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except Exception:
+            return raw
+    return raw
+
+
+def parse_events() -> List[Dict[str, object]]:
+    if not AUDIT_LOG.is_file():
+        return []
+    events: Dict[Tuple[str, str], Dict[str, object]] = {}
+    try:
+        with AUDIT_LOG.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if KEY not in line and "msg=audit(" not in line:
+                    continue
+                if not line.startswith("type="):
+                    continue
+                typ = line[5:].split(None, 1)[0]
+                mm = MSG_RE.search(line)
+                if not mm:
+                    continue
+                key = (mm.group(1), mm.group(2))
+                ev = events.setdefault(key, {"epoch": int(mm.group(1)), "serial": mm.group(2), "paths": [], "types": {}})
+                fields = parse_fields(line)
+                if typ == "PATH":
+                    name = fields.get("name", "")
+                    if name and name != "(null)":
+                        ev["paths"].append((name, fields.get("nametype", "")))  # type: ignore[union-attr]
+                elif typ in ("SYSCALL", "EXECVE", "PROCTITLE", "CWD", "CONFIG_CHANGE"):
+                    ev["types"][typ] = fields  # type: ignore[index]
+    except PermissionError:
+        print("firm-config-audit: cannot read audit log; run as root or via sudo", file=sys.stderr)
+        return []
+
+    out: List[Dict[str, object]] = []
+    lldap = load_lldap()
+    for ev in events.values():
+        types = ev["types"]  # type: ignore[assignment]
+        sc = types.get("SYSCALL") if isinstance(types, dict) else None
+        if not sc:
+            continue
+        if unquote(str(sc.get("key", ""))) != KEY:
+            continue
+        paths = []
+        for name, nametype in ev["paths"]:  # type: ignore[index]
+            if nametype in ("PARENT", "UNKNOWN") or name.endswith("/"):
+                continue
+            if name not in paths:
+                paths.append(name)
+        if not paths:
+            paths = ["(unknown)"]
+        uid = str(sc.get("uid", "unset"))
+        auid = str(sc.get("auid", "unset"))
+        local = uid_name(uid)
+        auid_local = uid_name(auid)
+        pid = str(sc.get("pid", ""))
+        ppid = str(sc.get("ppid", ""))
+        pt = decode_proctitle((types.get("PROCTITLE") or {}).get("proctitle")) if isinstance(types, dict) else ""
+        ts = dt.datetime.fromtimestamp(int(ev["epoch"]), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        base = {
+            "time": ts,
+            "path": paths[0] if len(paths) == 1 else paths,
+            "syscall": sc.get("syscall", ""),
+            "success": sc.get("success", ""),
+            "uid": f"{local}({uid})",
+            "euid": f"{uid_name(str(sc.get('euid', uid)))}({sc.get('euid', uid)})",
+            "auid": f"{auid_local}({auid})" if auid_local != "unset" else "unset",
+            "lldap": lldap_label(local, lldap),
+            "comm": sc.get("comm", ""),
+            "exe": sc.get("exe", ""),
+            "pid": pid,
+            "ppid": ppid,
+            "key": KEY,
+            "serial": ev["serial"],
+            "proctitle": pt,
+        }
+        tags = live_env_tags(pid)
+        if tags:
+            base["live_context"] = tags
+        out.append(base)
+    out.sort(key=lambda e: (str(e["time"]), str(e.get("serial", ""))))
+    return out
+
+
+def cmd_recent(args: argparse.Namespace) -> int:
+    limit_hours = args.hours if args.hours is not None else 24
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=limit_hours)
+    events = parse_events()
+    filtered = []
+    for ev in events:
+        try:
+            t = dt.datetime.strptime(str(ev["time"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        except Exception:
+            continue
+        if t < cutoff:
+            continue
+        p = ev["path"]
+        p_str = " ".join(p) if isinstance(p, list) else str(p)
+        if args.path and args.path not in p_str:
+            continue
+        filtered.append(ev)
+    if args.limit and args.limit > 0:
+        filtered = filtered[-args.limit :]
+    if args.json:
+        print(json.dumps(filtered, indent=2))
+        return 0
+    if not filtered:
+        print(f"No {KEY} audit events in the last {limit_hours}h.")
+        return 0
+    for ev in filtered:
+        paths = ev["path"]
+        paths = " ".join(paths) if isinstance(paths, list) else paths
+        print(
+            f"{ev['time']} | uid={ev['uid']} lldap={ev['lldap']} auid={ev['auid']} | "
+            f"comm={ev['comm']} exe={ev['exe']} pid={ev['pid']} ppid={ev['ppid']} | "
+            f"syscall={ev['syscall']} success={ev['success']} | {paths}"
+        )
+        if ev.get("proctitle"):
+            print(f"  cmd: {str(ev['proctitle'])[:400]}")
+        if ev.get("live_context"):
+            print(f"  context: {ev['live_context']}")
+    return 0
+
+
+def cmd_rules(_args: argparse.Namespace) -> int:
+    print(f"# rule file: {RULES_FILE}")
+    if RULES_FILE.is_file():
+        print(RULES_FILE.read_text(encoding="utf-8"))
+    print("# active kernel audit rules:")
+    r = subprocess.run(["/usr/sbin/auditctl", "-l"], text=True, capture_output=True)
+    print(r.stdout.strip() or r.stderr.strip())
+    return 0 if r.returncode == 0 else 1
+
+
+def main() -> int:
+    ensure_root()
+    p = argparse.ArgumentParser(prog="firm-config-audit", description="Inspect critical-config auditd events")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pr = sub.add_parser("recent", help="Show recent critical config events")
+    pr.add_argument("--hours", type=int, default=24)
+    pr.add_argument("--path", default="")
+    pr.add_argument("--limit", type=int, default=200)
+    pr.add_argument("--json", action="store_true")
+    pr.set_defaults(func=cmd_recent)
+
+    pw = <redacted>
+    pw.add_argument("path")
+    pw.add_argument("--hours", type=int, default=168)
+    pw.add_argument("--limit", type=int, default=200)
+    pw.add_argument("--json", action="store_true")
+    pw.set_defaults(func=cmd_recent, path_filter_override=True)
+
+    prules = sub.add_parser("rules", help="Show installed critical-config audit rules")
+    prules.set_defaults(func=cmd_rules)
+
+    args = p.parse_args()
+    if getattr(args, "path_filter_override", False):
+        args.path = args.path_filter = getattr(args, "path", "")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

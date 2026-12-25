@@ -1,0 +1,21 @@
+[Unit]
+Description=Homelab Scheduled Jobs Monitor, Control Plane & Audit UI
+Requires=network.target
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/ubuntu/Workspace/jobs
+Environment=JOBS_PORT=17172
+Environment=JOBS_DB_PATH=/home/ubuntu/Workspace/jobs/data/jobs.db
+Environment=GATEWAY_HEALTH_URL=http://172.30.0.4:8080/health
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/jobs/homelab_jobs.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Homelab Git Drift Watcher (auto-snapshots uncommitted code & config edits)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-change snapshot
+StandardOutput=journal
+StandardError=journal

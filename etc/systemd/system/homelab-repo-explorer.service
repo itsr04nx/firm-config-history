@@ -1,0 +1,21 @@
+[Unit]
+Description=Homelab Repo Explorer (GitHub-style Code, History & Live Services Portal)
+Requires=network.target
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/ubuntu/Workspace/repo-explorer
+Environment=REPO_EXPLORER_BIND=0.0.0.0
+Environment=REPO_EXPLORER_PORT=17178
+Environment=GH_CONFIG_DIR=/home/ubuntu/.config/gh
+ExecStart=/usr/bin/python3 /home/ubuntu/Workspace/repo-explorer/app.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

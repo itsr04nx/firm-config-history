@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""firm-doc-hook — GitHub-Actions-style post-commit documentation sync hook.
+
+Queues config/code commits across all firm-change repos, debounces bursts
+per repo (5m window), routes each repo to the appropriate active Paperclip
+agent (auto-falling back if paused), tracks every event in SQLite
+(/var/lib/firm-doc-hook/events.db), and triggers the agent to update
+/home/ubuntu/Memory internal documentation via `firm-docs`.
+
+Usage:
+  firm-doc-hook install                      Install post-commit hooks across repos
+  firm-doc-hook enqueue <repo> [rev]         Queue a commit (called by git hook)
+  firm-doc-hook dispatch [--force] [--dry-run]  Flush ready batches to Paperclip
+  firm-doc-hook status                       Summary counts, routing & timer state
+  firm-doc-hook queue [-n 25]                Show recent tracked hook events
+  firm-doc-hook skip <event_id>              Mark a pending event as skipped
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import html as html_lib
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DB_DIR = Path("/var/lib/firm-doc-hook")
+DB_PATH = DB_DIR / "events.db"
+LOCK_PATH = DB_DIR / "hook.lock"
+MEMORY_DIR = Path("/home/ubuntu/Memory")
+REPO_EXPLORER_BASE = "https://repo.rohan.run.place"
+NOTIFY_CFG_PATH = Path("/etc/firm-doc-hook/notify.json")
+DEFAULT_NOTIFY_CFG = {
+    "enabled": True,
+    "to": ["rohan@rohan.run.place"],
+    "sender_mailbox": "infra-maintenance-agent@rohan.run.place",
+    "sender_name": "Firm Doc Sync (Repo Actions)",
+    "notify_states": ["queued", "waiting", "in_progress", "in_review", "succeeded", "blocked", "failed", "cancelled"],
+}
+STATE_META = {
+    "queued":      ("⏳", "Queued",      "#475569", "#f1f5f9", "#cbd5e1", "Commit queued inside debounce window."),
+    "waiting":     ("📬", "Waiting",     "#b45309", "#fef3c7", "#fcd34d", "Dispatched to Paperclip agent and awaiting pickup."),
+    "in_progress": ("🔄", "In progress", "#1d4ed8", "#dbeafe", "#93c5fd", "Agent is actively reviewing changes and updating firm docs."),
+    "in_review":   ("👀", "In review",   "#6d28d9", "#ede9fe", "#c4b5fd", "Documentation review is awaiting sign-off."),
+    "succeeded":   ("✅", "Succeeded",   "#15803d", "#dcfce7", "#86efac", "Documentation sync completed successfully."),
+    "blocked":     ("⛔", "Blocked",     "#b91c1c", "#fee2e2", "#fca5a5", "Doc sync ticket is blocked and needs attention."),
+    "failed":      ("❌", "Failed",      "#b91c1c", "#fee2e2", "#fca5a5", "Doc sync dispatch failed after retries."),
+    "cancelled":   ("🚫", "Cancelled",   "#4b5563", "#f3f4f6", "#d1d5db", "Doc sync ticket was cancelled."),
+}
+
+PAPERCLIP_BASE = os.environ.get("PAPERCLIP_BASE_URL", "http://172.30.0.7:3100").rstrip("/")
+PAPERCLIP_COMPANY = os.environ.get("PAPERCLIP_COMPANY_ID", "3686b526-37c3-493b-957b-722b30270cef")
+DEBOUNCE_SEC = int(os.environ.get("FIRM_DOC_HOOK_DEBOUNCE_SEC", "300"))
+REPO_DEBOUNCE_SEC = {"firm-config-history": 1800}
+REPO_MAX_WAIT_SEC = {"firm-config-history": 3600}
+MAX_BATCH_WAIT_SEC = int(os.environ.get("FIRM_DOC_HOOK_MAX_WAIT_SEC", "900"))
+
+# Kept aligned with /usr/local/bin/firm-change (memory excluded to avoid loops).
+REPOS: Dict[str, Path] = {
+    "myai": Path("/home/ubuntu/Workspace/myai"),
+    "browser-gateway": Path("/home/ubuntu/Workspace/browser/gateway"),
+    "browser-infra": Path("/home/ubuntu/Workspace/browser"),
+    "authelia-nginx": Path("/home/ubuntu/Workspace/authelia/nginx"),
+    "ai-gateway": Path("/home/ubuntu/Workspace/ai-gateway"),
+    "paperclip": Path("/home/ubuntu/Workspace/paperclip"),
+    "db-explorer": Path("/home/ubuntu/Workspace/db-explorer"),
+    "jobs": Path("/home/ubuntu/Workspace/jobs"),
+    "incident-viewer": Path("/home/ubuntu/Workspace/incident-viewer"),
+    "repo-explorer": Path("/home/ubuntu/Workspace/repo-explorer"),
+    "run-ui": Path("/home/ubuntu/Workspace/run-ui"),
+    "firm-brand": Path("/home/ubuntu/Workspace/firm-brand"),
+    "agent-driver": Path("/home/ubuntu/Workspace/browser/agent-driver"),
+    "firm-config-history": Path("/var/lib/firm-config-history"),
+}
+
+# Repo -> preferred active Paperclip agent name (+ search keywords for Memory docs).
+ROUTING: Dict[str, Tuple[str, List[str]]] = {
+    "myai": ("George", ["myai", "copilot"]),
+    "browser-gateway": ("George", ["browser-gateway", "goto", "internal-hub", "portal"]),
+    "repo-explorer": ("George", ["repo-explorer", "repo.rohan"]),
+    "db-explorer": ("George", ["db-explorer", "db.rohan"]),
+    "incident-viewer": ("George", ["incident-viewer", "incidents.rohan"]),
+    "run-ui": ("George", ["run-ui", "runui", "design"]),
+    "authelia-nginx": ("Infra Maintenance Agent", ["authelia", "nginx", "cors", "sso"]),
+    "browser-infra": ("Infra Maintenance Agent", ["selkies", "ff-rohan", "browser", "squid"]),
+    "paperclip": ("Infra Maintenance Agent", ["paperclip", "agent"]),
+    "jobs": ("IT Operations Agent", ["jobs", "timer", "cron", "scheduler"]),
+    "ai-gateway": ("IT Operations Agent", ["ai-gateway", "litellm", "firm/fast"]),
+    "firm-brand": ("George", ["firm-brand", "brand", "logo", "favicon"]),
+    "agent-driver": ("George", ["agent-driver", "browser", "playwright"]),
+    "firm-config-history": ("Infra Maintenance Agent", ["config", "nginx", "authelia", "systemd"]),
+}
+
+FALLBACK_AGENTS = ["George", "Infra Maintenance Agent", "IT Operations Agent", "Priya Raghavan"]
+
+RELEVANT_EXTS = {
+    ".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".htm", ".css",
+    ".conf", ".yml", ".yaml", ".json", ".toml", ".sh", ".service", ".timer",
+}
+RELEVANT_NAMES = {"Dockerfile", "docker-compose.yml", "docker-compose.yaml", ".gitignore"}
+SKIP_SUBJECT_RE = re.compile(r"(\[skip-doc\]|\[no-doc\]|^docs(?:\([^)]*\))?:)", re.IGNORECASE)
+CRITICAL_PATH_RES = (
+    re.compile(r"(^|/)default\.conf$"),
+    re.compile(r"(^|/)docker-compose[^/]*\.ya?ml$"),
+    re.compile(r"^etc/systemd/system/"),
+    re.compile(r"^etc/audit/"),
+    re.compile(r"^etc/sudoers(?:\.d/|$)"),
+    re.compile(r"^etc/docker/"),
+    re.compile(r"^usr/local/bin/"),
+    re.compile(r"^usr/local/lib/"),
+    re.compile(r"(^|/)(?:squid\.conf|netdata\.conf|health_alarm_notify\.conf|service\.json)$"),
+)
+HOOK_MARKER = "# managed-by: firm-doc-hook"
+
+HOOK_SCRIPT = f"""#!/usr/bin/env bash
+{HOOK_MARKER}
+# Non-blocking: queues commit for debounced Paperclip documentation review.
+if [ -x /usr/local/bin/firm-doc-hook ]; then
+  /usr/local/bin/firm-doc-hook enqueue "__REPO__" HEAD >/dev/null 2>&1 || true
+fi
+exit 0
+"""
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_epoch() -> int:
+    return int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+
+def connect_db() -> sqlite3.Connection:
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL,
+            commit_sha TEXT NOT NULL,
+            short_sha TEXT NOT NULL,
+            author TEXT NOT NULL,
+            actor_slug TEXT DEFAULT '',
+            subject TEXT NOT NULL,
+            changed_files TEXT NOT NULL,
+            diff_stat TEXT DEFAULT '',
+            relevant_count INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            skip_reason TEXT DEFAULT '',
+            target_agent TEXT DEFAULT '',
+            paperclip_issue_id TEXT DEFAULT '',
+            paperclip_identifier TEXT DEFAULT '',
+            error TEXT DEFAULT '',
+            created_epoch INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            dispatched_at TEXT DEFAULT '',
+            UNIQUE(repo, commit_sha)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(status, repo)")
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    for col, ddl in [
+        ("last_state", "TEXT DEFAULT ''"),
+        ("last_notified_state", "TEXT DEFAULT ''"),
+        ("email_root_msg_id", "TEXT DEFAULT ''"),
+        ("email_refs", "TEXT DEFAULT '[]'"),
+        ("state_updated_at", "TEXT DEFAULT ''"),
+    ]:
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
+    conn.commit()
+    return conn
+
+
+def git_out(repo_path: Path, args: List[str]) -> str:
+    r = subprocess.run(
+        ["git", "-c", f"safe.directory={repo_path}", "-C", str(repo_path), *args],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"git {' '.join(args)} failed")
+    return r.stdout
+
+
+def is_critical_file(rel: str) -> bool:
+    return any(rx.search(rel) for rx in CRITICAL_PATH_RES)
+
+
+def is_relevant_file(rel: str) -> bool:
+    p = Path(rel)
+    if p.name in RELEVANT_NAMES:
+        return True
+    if any(part in (".git", "__pycache__", "node_modules", "ssl", "data", "access-backups") for part in p.parts):
+        return False
+    posix = p.as_posix()
+    # Extensionless host scripts and security/audit config are doc-relevant.
+    if posix.startswith(("usr/local/bin/", "usr/local/lib/", "etc/systemd/system/", "etc/audit/", "etc/sudoers.d/", "etc/docker/")):
+        return True
+    if posix == "etc/sudoers":
+        return True
+    return p.suffix.lower() in RELEVANT_EXTS
+
+
+def paperclip_api(path: str, method: str = "GET", body: Optional[Dict[str, Any]] = None) -> Any:
+    hdrs = {
+        "Host": "paperclip",
+        "remote-user": "rohan",
+        "remote-email": "rohan@rohan.run.place",
+        "remote-name": "rohan",
+        "remote-groups": "admins",
+        "Origin": "https://paperclip.rohan.run.place",
+        "Content-Type": "application/json",
+    }
+    key = os.environ.get("PAPERCLIP_API_KEY")
+    if key:
+        hdrs["Authorization"] = f"Bearer {key}"
+        for k in ("remote-user", "remote-email", "remote-name", "remote-groups"):
+            hdrs.pop(k, None)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        req = urllib.request.Request(f"{PAPERCLIP_BASE}{path}", data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code in (502, 503, 504) and attempt < 2:
+                last_exc = exc
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+
+
+def find_relevant_docs(repo: str, keywords: List[str], limit: int = 6) -> List[str]:
+    if not MEMORY_DIR.is_dir():
+        return []
+    hits: List[Tuple[int, str]] = []
+    kws = [k.lower() for k in keywords]
+    for md in MEMORY_DIR.rglob("*.md"):
+        rel = md.relative_to(MEMORY_DIR).as_posix()
+        if rel.startswith((".git/", "incidents/")):
+            continue
+        low_rel = rel.lower()
+        score = sum(3 for k in kws if k in low_rel)
+        if score == 0:
+            try:
+                head = md.read_text(encoding="utf-8", errors="ignore")[:3000].lower()
+                score = sum(1 for k in kws if k in head)
+            except Exception:
+                pass
+        if score > 0:
+            hits.append((score, rel))
+    hits.sort(key=lambda x: (-x[0], x[1]))
+    return [p for _, p in hits[:limit]]
+
+
+def pick_active_agent(preferred_name: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    raw = paperclip_api(f"/api/companies/{PAPERCLIP_COMPANY}/agents")
+    agents = raw if isinstance(raw, list) else raw.get("agents", raw.get("items", []))
+    by_name = {str(a.get("name", "")): a for a in agents}
+    active_statuses = {"idle", "active", "running", "ready"}
+
+    note = ""
+    candidates = [preferred_name] + [n for n in FALLBACK_AGENTS if n != preferred_name]
+    for nm in candidates:
+        a = by_name.get(nm)
+        if a and str(a.get("status", "")).lower() in active_statuses:
+            if nm != preferred_name:
+                note = f" (fallback from paused/unavailable {preferred_name})"
+            return a, note
+    return None, "no active Paperclip agents found"
+
+
+def cmd_install(_args: argparse.Namespace) -> int:
+    installed = 0
+    for name, path in REPOS.items():
+        git_dir = path / ".git"
+        if not git_dir.is_dir():
+            print(f"SKIP {name}: no .git at {path}")
+            continue
+        hooks_dir = git_dir / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        hook_file = hooks_dir / "post-commit"
+        content = HOOK_SCRIPT.replace("__REPO__", name)
+        if hook_file.is_file():
+            existing = hook_file.read_text(encoding="utf-8", errors="ignore")
+            if HOOK_MARKER in existing:
+                print(f"OK   {name}: post-commit already installed")
+                continue
+            # Append safely to existing custom hook
+            hook_file.write_text(
+                existing.rstrip() + f"\n\n{HOOK_MARKER}\n/usr/local/bin/firm-doc-hook enqueue \"{name}\" HEAD >/dev/null 2>&1 || true\n",
+                encoding="utf-8",
+            )
+            hook_file.chmod(0o755)
+            print(f"APP  {name}: appended to existing post-commit")
+            installed += 1
+            continue
+        hook_file.write_text(content, encoding="utf-8")
+        hook_file.chmod(0o755)
+        print(f"INST {name}: installed {hook_file}")
+        installed += 1
+    print(f"Done: {installed} hook(s) written, {len(REPOS)} repos covered (memory excluded).")
+    return 0
+
+
+
+def load_notify_cfg() -> Dict[str, Any]:
+    cfg = dict(DEFAULT_NOTIFY_CFG)
+    try:
+        if NOTIFY_CFG_PATH.is_file():
+            user = json.loads(NOTIFY_CFG_PATH.read_text(encoding="utf-8"))
+            if isinstance(user, dict):
+                cfg.update(user)
+    except Exception:
+        pass
+    env_to = os.environ.get("DOC_SYNC_NOTIFY_TO", "").strip()
+    if env_to:
+        cfg["to"] = [x.strip() for x in env_to.split(",") if x.strip()]
+    return cfg
+
+
+def map_paperclip_state(pc_status: str) -> str:
+    st = str(pc_status or "").lower().strip()
+    if st in ("done", "completed", "closed"):
+        return "succeeded"
+    if st in ("in_progress", "running"):
+        return "in_progress"
+    if st == "in_review":
+        return "in_review"
+    if st == "blocked":
+        return "blocked"
+    if st in ("cancelled", "canceled"):
+        return "cancelled"
+    if st in ("todo", "backlog", "open", "pending"):
+        return "waiting"
+    return "waiting"
+
+
+def send_state_email(
+    conn: sqlite3.Connection,
+    rows: List[sqlite3.Row],
+    state: str,
+    *,
+    error_detail: str = "",
+    dry_run: bool = False,
+) -> bool:
+    ncfg = load_notify_cfg()
+    if not ncfg.get("enabled"):
+        return False
+    allowed = set(ncfg.get("notify_states") or [])
+    if state not in allowed:
+        return False
+    recipients = [str(x).strip() for x in (ncfg.get("to") or []) if str(x).strip()]
+    if not recipients or not rows:
+        return False
+
+    lead = rows[-1]
+    repo = str(lead["repo"])
+    ident = str(lead["paperclip_identifier"] or "")
+    issue_id = str(lead["paperclip_issue_id"] or "")
+    agent_name = str(lead["target_agent"] or "Unassigned")
+    icon, label, fg, bg, border, summary_line = STATE_META.get(
+        state, ("•", state.title(), "#334155", "#f1f5f9", "#cbd5e1", "Doc sync state updated.")
+    )
+
+    tag = f"[{ident}]" if ident else f"({lead['short_sha']})"
+    if len(rows) > 1:
+        subj = f"[Doc Sync] {icon} {repo}: {len(rows)} commits — {label} {tag}"
+    else:
+        subj = f"[Doc Sync] {icon} {repo} ({lead['short_sha']}) — {label} {tag}"
+
+    # Threading across the lifecycle of the same batch/issue (like GitHub Actions emails)
+    root_mid = ""
+    refs: List[str] = []
+    for r in rows:
+        rm = str(r["email_root_msg_id"] or "")
+        if rm:
+            root_mid = rm
+        try:
+            rr = json.loads(r["email_refs"] or "[]")
+            for m in rr:
+                if m and m not in refs:
+                    refs.append(m)
+        except Exception:
+            pass
+    in_reply_to = refs[-1] if refs else (root_mid or None)
+    if in_reply_to and not subj.startswith("Re: "):
+        subj = "Re: " + subj
+
+    actions_url = f"{REPO_EXPLORER_BASE}/repo/{repo}/actions"
+    issue_url = f"https://paperclip.rohan.run.place/ROH/issues/{ident}" if ident else ""
+
+    commit_html_items = []
+    commit_txt_items = []
+    all_files: List[str] = []
+    for r in rows:
+        c_url = f"{REPO_EXPLORER_BASE}/repo/{repo}/commit/{r['short_sha']}"
+        commit_html_items.append(
+            f'<li style="margin:4px 0;"><a href="{html_lib.escape(c_url)}" style="color:#2563eb;text-decoration:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{html_lib.escape(r["short_sha"])}</a> '
+            f'— {html_lib.escape(str(r["subject"]))} <span style="color:#64748b;">({html_lib.escape(str(r["author"]))})</span></li>'
+        )
+        commit_txt_items.append(f"- {r['short_sha']} — {r['subject']} ({r['author']})  {c_url}")
+        try:
+            for f in json.loads(r["changed_files"] or "[]"):
+                if f not in all_files:
+                    all_files.append(f)
+        except Exception:
+            pass
+
+    err_html = ""
+    err_txt = ""
+    err_val = (error_detail or str(lead["error"] or "")).strip()
+    if err_val:
+        err_html = (
+            f'<div style="margin:12px 0;padding:10px 12px;background:#fef2f2;border:1px solid #fecaca;'
+            f'border-radius:6px;color:#991b1b;font-size:13px;"><strong>Error:</strong> '
+            f'<code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{html_lib.escape(err_val[:300])}</code></div>'
+        )
+        err_txt = f"\nError: {err_val[:300]}\n"
+
+    issue_row_html = (
+        f'<tr><td style="padding:4px 10px 4px 0;color:#64748b;font-size:13px;">Issue</td>'
+        f'<td style="padding:4px 0;font-size:13px;"><a href="{html_lib.escape(issue_url)}" style="color:#2563eb;text-decoration:none;font-weight:600;">{html_lib.escape(ident)}</a></td></tr>'
+        if ident else ""
+    )
+    btn_issue = (
+        f'<a href="{html_lib.escape(issue_url)}" style="display:inline-block;padding:8px 14px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-size:13px;font-weight:600;margin-right:8px;">Open {html_lib.escape(ident)}</a>'
+        if ident else ""
+    )
+    ts_utc = now_utc()
+
+    html_body = f"""<!doctype html>
+<html><body style="margin:0;padding:20px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
+  <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+    <div style="padding:16px 20px;border-bottom:1px solid #e2e8f0;background:#ffffff;">
+      <div style="display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;color:{fg};background:{bg};border:1px solid {border};">
+        {icon} {html_lib.escape(label.upper())}
+      </div>
+      <h2 style="margin:10px 0 4px;font-size:18px;font-weight:700;color:#0f172a;">Doc Sync · {html_lib.escape(repo)}</h2>
+      <p style="margin:0;font-size:13px;color:#475569;">{html_lib.escape(summary_line)}</p>
+    </div>
+    <div style="padding:16px 20px;">
+      <table style="border-collapse:collapse;margin-bottom:12px;">
+        <tr><td style="padding:4px 10px 4px 0;color:#64748b;font-size:13px;">Repository</td><td style="padding:4px 0;font-size:13px;font-weight:600;">{html_lib.escape(repo)}</td></tr>
+        <tr><td style="padding:4px 10px 4px 0;color:#64748b;font-size:13px;">Agent</td><td style="padding:4px 0;font-size:13px;">{html_lib.escape(agent_name)}</td></tr>
+        {issue_row_html}
+        <tr><td style="padding:4px 10px 4px 0;color:#64748b;font-size:13px;">Files changed</td><td style="padding:4px 0;font-size:13px;">{len(all_files)}</td></tr>
+        <tr><td style="padding:4px 10px 4px 0;color:#64748b;font-size:13px;">Updated (UTC)</td><td style="padding:4px 0;font-size:13px;">{html_lib.escape(ts_utc)}</td></tr>
+      </table>
+      {err_html}
+      <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#64748b;margin:12px 0 6px;">Commits ({len(rows)})</div>
+      <ul style="margin:0;padding-left:18px;font-size:13px;color:#1e293b;">
+        {''.join(commit_html_items)}
+      </ul>
+      <div style="margin-top:18px;">
+        {btn_issue}
+        <a href="{html_lib.escape(actions_url)}" style="display:inline-block;padding:8px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-size:13px;font-weight:600;">View Actions</a>
+      </div>
+    </div>
+    <div style="padding:10px 20px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+      Automated notification from <strong>firm-doc-hook</strong> · Rohan Run Place Repo Actions
+    </div>
+  </div>
+</body></html>"""
+
+    plain_lines = [
+        f"[Doc Sync] {repo} — {label.upper()} {tag}",
+        summary_line,
+        "",
+        f"Repository: {repo}",
+        f"Agent: {agent_name}",
+    ]
+    if ident:
+        plain_lines.append(f"Issue: {ident} ({issue_url})")
+    plain_lines.extend([
+        f"Files changed: {len(all_files)}",
+        f"Updated (UTC): {ts_utc}",
+    ])
+    if err_txt:
+        plain_lines.append(err_txt)
+    plain_lines.append("")
+    plain_lines.append(f"Commits ({len(rows)}):")
+    plain_lines.extend(commit_txt_items)
+    plain_lines.append("")
+    plain_lines.append(f"Actions: {actions_url}")
+    plain_body = "\n".join(plain_lines)
+
+    if dry_run:
+        print(f"DRY-MAIL -> {recipients} | {subj}")
+        return True
+
+    try:
+        sys.path.insert(0, "/usr/local/lib")
+        import firm_mail_lib as fml  # noqa: E402
+        cfg = fml.load_config()
+        sender_agent = {
+            "id": "firm-doc-hook",
+            "name": ncfg.get("sender_name", "Firm Doc Sync (Repo Actions)"),
+            "role": "automation",
+            "_mailbox": ncfg.get("sender_mailbox", "infra-maintenance-agent@rohan.run.place"),
+        }
+        res = fml.send_and_record_email(
+            cfg,
+            sender_agent,
+            recipients,
+            subj,
+            html_body,
+            in_reply_to=in_reply_to,
+            references=refs or None,
+            is_html=True,
+            issue_id=issue_id or None,
+            issue_identifier=ident or None,
+            plain_text=plain_body,
+        )
+        msg_id = str((res or {}).get("message_id") or "")
+        if not root_mid and msg_id:
+            root_mid = msg_id
+        if msg_id and msg_id not in refs:
+            refs.append(msg_id)
+        ids = [r["id"] for r in rows]
+        qmarks = ",".join("?" for _ in ids)
+        conn.execute(
+            f"""UPDATE events
+                SET last_state=?, last_notified_state=?, email_root_msg_id=?,
+                    email_refs=?, state_updated_at=?
+                WHERE id IN ({qmarks})""",
+            [state, state, root_mid, json.dumps(refs[-20:]), ts_utc, *ids],
+        )
+        conn.commit()
+        return True
+    except Exception as exc:
+        print(f"WARN mail notify ({repo}/{state}): {exc}", file=sys.stderr)
+        return False
+
+
+def sync_states_and_notify(conn: sqlite3.Connection, *, seed_only: bool = False, dry_run: bool = False) -> int:
+    rows = conn.execute(
+        "SELECT * FROM events WHERE status='dispatched' AND paperclip_issue_id != '' ORDER BY id ASC"
+    ).fetchall()
+    if not rows:
+        return 0
+
+    try:
+        raw = paperclip_api(f"/api/companies/{PAPERCLIP_COMPANY}/issues?limit=200")
+        arr = raw if isinstance(raw, list) else raw.get("issues", raw.get("items", []))
+    except Exception as exc:
+        print(f"WARN sync fetch issues failed: {exc}", file=sys.stderr)
+        return 0
+
+    by_id = {str(x.get("id") or ""): x for x in arr if x.get("id")}
+    # Group by paperclip_issue_id so a multi-commit batch sends 1 clean threaded email per transition
+    by_issue: Dict[str, List[sqlite3.Row]] = {}
+    for r in rows:
+        by_issue.setdefault(str(r["paperclip_issue_id"]), []).append(r)
+
+    notified = 0
+    for iid, grp in by_issue.items():
+        iss = by_id.get(iid)
+        if not iss:
+            continue
+        eff_state = map_paperclip_state(str(iss.get("status") or ""))
+        prev_notified = str(grp[-1]["last_notified_state"] or "")
+        prev_state = str(grp[-1]["last_state"] or "")
+        if seed_only:
+            ids = [r["id"] for r in grp]
+            qmarks = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE events SET last_state=?, last_notified_state=?, state_updated_at=? WHERE id IN ({qmarks})",
+                [eff_state, eff_state, now_utc(), *ids],
+            )
+            conn.commit()
+            continue
+
+        if eff_state != prev_notified:
+            ok = send_state_email(conn, grp, eff_state, dry_run=dry_run)
+            if ok:
+                notified += 1
+                print(f"NOTIFY {grp[-1]['repo']} ({grp[-1]['paperclip_identifier']}): {prev_state or '-'} -> {eff_state}")
+        elif eff_state != prev_state:
+            ids = [r["id"] for r in grp]
+            qmarks = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE events SET last_state=?, state_updated_at=? WHERE id IN ({qmarks})",
+                [eff_state, now_utc(), *ids],
+            )
+            conn.commit()
+    return notified
+
+def cmd_enqueue(args: argparse.Namespace) -> int:
+    repo = args.repo
+    if repo not in REPOS:
+        print(f"Unknown/skipped repo: {repo}", file=sys.stderr)
+        return 0
+    path = REPOS[repo]
+    if not (path / ".git").is_dir():
+        return 0
+
+    meta = git_out(path, ["log", "-n", "1", "--format=%H%x1f%h%x1f%an%x1f%s%x1f%(trailers:key=Actor-Slug,valueonly)%x1f%(trailers:key=Doc-Hook,valueonly)", args.rev]).strip()
+    parts = meta.split("\x1f")
+    sha, short_sha, author, subject = parts[0], parts[1], parts[2], parts[3]
+    actor_slug = (parts[4] if len(parts) > 4 else "").strip()
+    doc_trailer = (parts[5] if len(parts) > 5 else "").strip().lower()
+
+    files_raw = git_out(path, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha]).splitlines()
+    files = [f.strip() for f in files_raw if f.strip()]
+    relevant = [f for f in files if is_relevant_file(f)]
+    stat = git_out(path, ["diff-tree", "--no-commit-id", "--stat", "--summary", "-r", sha]).strip()
+    # Keep diff stat concise
+    stat_lines = stat.splitlines()
+    if len(stat_lines) > 22:
+        stat = "\n".join(stat_lines[:20] + [f"... ({len(stat_lines) - 20} more lines)"])
+
+    critical = [f for f in files if is_critical_file(f)]
+    skip_reason = ""
+    if critical:
+        # Critical config files always get a documentation review ticket,
+        # even if the commit carries [skip-doc] / a docs-only subject.
+        skip_reason = ""
+    elif doc_trailer == "skip":
+        skip_reason = "Doc-Hook: skip trailer"
+    elif SKIP_SUBJECT_RE.search(subject):
+        skip_reason = "skip marker or docs-only subject"
+    elif not relevant:
+        skip_reason = "no doc-relevant code/config files"
+
+    status = "skipped" if skip_reason else "pending"
+    target_agent = ROUTING.get(repo, ("George", []))[0]
+
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        conn = connect_db()
+        try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO events
+                (repo, commit_sha, short_sha, author, actor_slug, subject,
+                 changed_files, diff_stat, relevant_count, status, skip_reason,
+                 target_agent, created_epoch, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    repo, sha, short_sha, author, actor_slug, subject,
+                    json.dumps(files), stat, len(relevant), status, skip_reason,
+                    target_agent, now_epoch(), now_utc(),
+                ),
+            )
+            inserted_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.commit()
+            if status == "pending" and inserted_id:
+                row = conn.execute("SELECT * FROM events WHERE id=?", (inserted_id,)).fetchone()
+                if row and row["commit_sha"] == sha and not row["last_notified_state"]:
+                    send_state_email(conn, [row], "queued")
+        finally:
+            conn.close()
+    return 0
+
+
+def build_issue_payload(repo: str, rows: List[sqlite3.Row], agent: Dict[str, Any], note: str) -> Dict[str, Any]:
+    _, keywords = ROUTING.get(repo, ("George", [repo]))
+    doc_hints = find_relevant_docs(repo, keywords)
+
+    commit_lines = []
+    all_files: List[str] = []
+    for r in rows:
+        url = f"{REPO_EXPLORER_BASE}/repo/{repo}/commit/{r['short_sha']}"
+        commit_lines.append(f"- [`{r['short_sha']}`]({url}) — {r['subject']} *(by {r['author']})*")
+        for f in json.loads(r["changed_files"] or "[]"):
+            if f not in all_files:
+                all_files.append(f)
+
+    files_md = "\n".join(f"- `{f}`" for f in all_files[:35])
+    if len(all_files) > 35:
+        files_md += f"\n- ... *(+{len(all_files) - 35} more files)*"
+
+    docs_md = (
+        "\n".join(f"- `/home/ubuntu/Memory/{d}`" for d in doc_hints)
+        if doc_hints
+        else "- Search `/home/ubuntu/Memory/` for references to `" + repo + "`"
+    )
+    stat_md = rows[-1]["diff_stat"] or ""
+    if len(rows) > 1:
+        title = f"[Doc Sync] {repo}: {len(rows)} commits need firm docs review"
+    else:
+        subj = rows[0]["subject"]
+        title = f"[Doc Sync] {repo}: {subj[:80]}"
+
+    desc = "\n".join([
+        f"Automated post-commit documentation review triggered by **`firm-doc-hook`**{note}.",
+        "",
+        f"### Commits ({len(rows)}) in `{repo}`",
+        *commit_lines,
+        "",
+        f"### Changed Files ({len(all_files)})",
+        files_md,
+        "",
+        "### Latest Diffstat (secret-free)",
+        "```text",
+        stat_md,
+        "```",
+        "",
+        "### Suggested Internal Docs to Review (`/home/ubuntu/Memory`)",
+        docs_md,
+        "",
+        "### Acceptance Criteria",
+        "1. Review the commit(s) above via `repo.rohan.run.place` or `git show` (do **not** expose secrets).",
+        "2. Update any stale architecture, runbook, endpoint, or config docs in `/home/ubuntu/Memory`.",
+        "3. Commit doc updates using `firm-docs` (or mark why no doc update was required).",
+        "4. Post a short summary with the Memory commit SHA (or `no doc change needed`) and close this ticket.",
+    ])
+
+    return {
+        "title": title,
+        "description": desc,
+        "status": "todo",
+        "priority": "low",
+        "assigneeAgentId": agent["id"],
+    }
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        conn = connect_db()
+        pending = conn.execute(
+            "SELECT * FROM events WHERE status='pending' ORDER BY repo, id ASC"
+        ).fetchall()
+        if not pending:
+            n = sync_states_and_notify(conn, dry_run=args.dry_run)
+            if n:
+                print(f"Queue empty — synced {n} state notification(s).")
+            else:
+                print("Queue empty — nothing to dispatch.")
+            conn.close()
+            return 0
+
+        by_repo: Dict[str, List[sqlite3.Row]] = {}
+        for r in pending:
+            by_repo.setdefault(r["repo"], []).append(r)
+
+        now = now_epoch()
+        dispatched = 0
+        for repo, rows in by_repo.items():
+            oldest = min(r["created_epoch"] for r in rows)
+            newest = max(r["created_epoch"] for r in rows)
+            # Wait until repo has been quiet for DEBOUNCE_SEC, OR exceeded MAX_BATCH_WAIT_SEC
+            deb = REPO_DEBOUNCE_SEC.get(repo, DEBOUNCE_SEC)
+            maxw = REPO_MAX_WAIT_SEC.get(repo, MAX_BATCH_WAIT_SEC)
+            if not args.force and (now - newest) < deb and (now - oldest) < maxw:
+                print(f"WAIT {repo}: {len(rows)} commit(s) still inside {deb}s debounce window")
+                continue
+
+            pref = ROUTING.get(repo, ("George", []))[0]
+            agent, note = pick_active_agent(pref)
+            if not agent:
+                print(f"ERR  {repo}: {note}", file=sys.stderr)
+                continue
+
+            payload = build_issue_payload(repo, rows, agent, note)
+            if args.dry_run:
+                print(f"=== DRY-RUN [{repo}] -> {agent['name']}{note} ===")
+                print("TITLE:", payload["title"])
+                print("DESCRIPTION:\n" + payload["description"])
+                print()
+                continue
+
+            try:
+                created = paperclip_api(f"/api/companies/{PAPERCLIP_COMPANY}/issues", "POST", payload)
+                issue = created.get("issue", created) if isinstance(created, dict) else {}
+                issue_id = str(issue.get("id", ""))
+                ident = str(issue.get("identifier", ""))
+                # Trigger agent heartbeat cleanly (non-fatal if Paperclip queues it anyway)
+                try:
+                    paperclip_api(
+                        f"/api/agents/{agent['id']}/heartbeat/invoke",
+                        "POST",
+                        {"issueId": issue_id, "reason": f"firm-doc-hook: {repo} ({len(rows)} commit(s))"},
+                    )
+                except Exception:
+                    pass
+
+                ids = [r["id"] for r in rows]
+                qmarks = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"""UPDATE events
+                        SET status='dispatched', target_agent=?, paperclip_issue_id=?,
+                            paperclip_identifier=?, dispatched_at=?, error=''
+                        WHERE id IN ({qmarks})""",
+                    [agent["name"], issue_id, ident, now_utc(), *ids],
+                )
+                conn.commit()
+                dispatched += 1
+                print(f"SENT {repo}: {len(rows)} commit(s) -> {agent['name']} ({ident or issue_id})")
+                fresh_rows = conn.execute(f"SELECT * FROM events WHERE id IN ({qmarks}) ORDER BY id ASC", ids).fetchall()
+                send_state_email(conn, fresh_rows, "waiting", dry_run=args.dry_run)
+            except Exception as exc:
+                ids = [r["id"] for r in rows]
+                qmarks = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE events SET status='error', error=? WHERE id IN ({qmarks})",
+                    [str(exc)[:400], *ids],
+                )
+                conn.commit()
+                print(f"ERR  {repo}: {exc}", file=sys.stderr)
+                fresh_rows = conn.execute(f"SELECT * FROM events WHERE id IN ({qmarks}) ORDER BY id ASC", ids).fetchall()
+                send_state_email(conn, fresh_rows, "failed", error_detail=str(exc), dry_run=args.dry_run)
+
+        if not args.dry_run:
+            sync_states_and_notify(conn, dry_run=False)
+        conn.close()
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        conn = connect_db()
+        try:
+            n = sync_states_and_notify(conn, seed_only=args.seed_existing, dry_run=args.dry_run)
+            print(f"{'Seeded' if args.seed_existing else 'Notified'} {n} issue group(s).")
+        finally:
+            conn.close()
+    return 0
+
+
+def cmd_test_mail(_args: argparse.Namespace) -> int:
+    conn = connect_db()
+    try:
+        row = conn.execute("SELECT * FROM events WHERE status='dispatched' ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            print("No dispatched event found to test.")
+            return 1
+        st = map_paperclip_state(row["last_state"] or "in_progress")
+        if row["last_state"] in STATE_META:
+            st = row["last_state"]
+        ok = send_state_email(conn, [row], st)
+        print("Test mail sent:" if ok else "Test mail FAILED:", row["repo"], row["paperclip_identifier"], st)
+        return 0 if ok else 1
+    finally:
+        conn.close()
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    conn = connect_db()
+    counts = dict(conn.execute("SELECT status, COUNT(*) FROM events GROUP BY status").fetchall())
+    total = sum(counts.values())
+    print(f"firm-doc-hook DB: {DB_PATH}")
+    print(f"Events: total={total} pending={counts.get('pending',0)} dispatched={counts.get('dispatched',0)} skipped={counts.get('skipped',0)} error={counts.get('error',0)}")
+    print("\nRouting table (11 repos; memory excluded to prevent loops):")
+    for repo, (agent, _kws) in ROUTING.items():
+        hook = REPOS[repo] / ".git" / "hooks" / "post-commit"
+        try:
+            ok = hook.is_file() and HOOK_MARKER in hook.read_text(encoding="utf-8", errors="ignore")
+            mark = "OK" if ok else "--"
+        except OSError:
+            mark = "??"
+        print(f"  [{mark}] {repo:<18s} -> {agent}")
+    rows = conn.execute("SELECT id, repo, short_sha, status, target_agent, paperclip_identifier, subject FROM events ORDER BY id DESC LIMIT 10").fetchall()
+    if rows:
+        print("\nRecent events:")
+        for r in rows:
+            ref = r["paperclip_identifier"] or "-"
+            print(f"  #{r['id']:<4d} [{r['status']:<10s}] {r['repo']:<16s} {r['short_sha']} -> {r['target_agent']:<23s} ({ref}) | {r['subject'][:48]}")
+    conn.close()
+    return 0
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    conn = connect_db()
+    rows = conn.execute(
+        "SELECT id, created_at, repo, short_sha, status, target_agent, paperclip_identifier, skip_reason, subject FROM events ORDER BY id DESC LIMIT ?",
+        (args.n,),
+    ).fetchall()
+    for r in rows:
+        extra = r["paperclip_identifier"] or r["skip_reason"] or ""
+        print(f"#{r['id']:<4d} {r['created_at']} [{r['status']:<10s}] {r['repo']:<16s} {r['short_sha']} | {r['target_agent']:<23s} | {extra:<16s} | {r['subject'][:50]}")
+    conn.close()
+    return 0
+
+
+def cmd_skip(args: argparse.Namespace) -> int:
+    conn = connect_db()
+    cur = conn.execute("UPDATE events SET status='skipped', skip_reason='manual skip' WHERE id=?", (args.event_id,))
+    conn.commit()
+    print(f"Skipped {cur.rowcount} event(s).")
+    conn.close()
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Git post-commit doc sync hook -> Paperclip agents")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install")
+    pe = sub.add_parser("enqueue")
+    pe.add_argument("repo")
+    pe.add_argument("rev", nargs="?", default="HEAD")
+    pd = sub.add_parser("dispatch")
+    pd.add_argument("--force", action="store_true")
+    pd.add_argument("--dry-run", action="store_true")
+    psy = sub.add_parser("sync")
+    psy.add_argument("--seed-existing", action="store_true")
+    psy.add_argument("--dry-run", action="store_true")
+    sub.add_parser("test-mail")
+    sub.add_parser("status")
+    pq = sub.add_parser("queue")
+    pq.add_argument("-n", type=int, default=25)
+    ps = sub.add_parser("skip")
+    ps.add_argument("event_id", type=int)
+
+    args = p.parse_args()
+    return {
+        "install": cmd_install,
+        "enqueue": cmd_enqueue,
+        "dispatch": cmd_dispatch,
+        "sync": cmd_sync,
+        "test-mail": cmd_test_mail,
+        "status": cmd_status,
+        "queue": cmd_queue,
+        "skip": cmd_skip,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
