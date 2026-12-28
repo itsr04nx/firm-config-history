@@ -9,7 +9,7 @@ TTL=1
 log() { logger -t dnsexit-update "$*"; echo "$*"; }
 
 [ -r "$KEYFILE" ] || { log "WARN: no API key at $KEYFILE; skipping DNS update"; exit 0; }
-KEY=""
+KEY="$(tr -d "[:space:]" < "$KEYFILE")"
 
 IP=""
 for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
