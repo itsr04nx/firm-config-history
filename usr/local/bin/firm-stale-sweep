@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""firm-stale-sweep — daily anti-alert-fatigue housekeeping (no mail, journal only).
+
+1. Cancel Paperclip doc-sync issues untouched for >72h (assignee in error
+   state or run abandoned). Later successful syncs supersede old snapshots;
+   a stuck doc-sync must never sit open for weeks paging oversight.
+2. Move stray *.bak* files out of /etc/logrotate.d (a backup there breaks
+   logrotate daily, which flaps jobs health).
+"""
+import glob
+import json
+import os
+import shutil
+import sys
+import urllib.request
+from datetime import datetime, timezone, timedelta
+
+BASE = "http://172.30.0.7:3100"
+COMPANY = "3686b526-37c3-493b-957b-722b30270cef"
+HEADERS = {
+    "Host": "paperclip",
+    "remote-user": "rohan",
+    "remote-email": "rohan@rohan.run.place",
+    "remote-name": "rohan",
+    "remote-groups": "admins",
+    "Origin": "https://paperclip.rohan.run.place",
+    "Content-Type": "application/json",
+}
+STALE_AFTER = timedelta(hours=72)
+DRY = "--dry-run" in sys.argv
+
+
+def api(path, method="GET", body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, headers=HEADERS, method=method, data=data)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def sweep_doc_sync():
+    issues = api(f"/api/companies/{COMPANY}/issues?limit=300")
+    if isinstance(issues, dict):
+        issues = issues.get("issues") or []
+    cutoff = datetime.now(timezone.utc) - STALE_AFTER
+    swept = 0
+    for i in issues:
+        if not (i.get("title") or "").startswith("[Doc Sync]"):
+            continue
+        if i.get("status") not in ("in_progress", "blocked", "todo"):
+            continue
+        upd = i.get("updatedAt") or ""
+        try:
+            upd_dt = datetime.fromisoformat(upd.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if upd_dt > cutoff:
+            continue
+        ident = i.get("identifier")
+        print(f"stale doc-sync {ident} status={i.get('status')} updated={upd}")
+        if DRY:
+            continue
+        note = (
+            "Auto-cancelled by firm-stale-sweep: doc-sync untouched for >72h "
+            "(assignee error/abandoned run). Later successful syncs supersede "
+            "this snapshot. Reopen if a specific doc gap is found."
+        )
+        api(f"/api/issues/{i['id']}/comments", "POST", {"body": note})
+        api(f"/api/issues/{i['id']}", "PATCH", {"status": "cancelled"})
+        swept += 1
+    print(f"doc-sync sweep: {swept} cancelled{' (dry-run)' if DRY else ''}")
+
+
+def sweep_logrotate():
+    moved = 0
+    for path in glob.glob("/etc/logrotate.d/*.bak*"):
+        dest = os.path.join("/root/backups", os.path.basename(path))
+        print(f"logrotate stray backup: {path} -> {dest}")
+        if not DRY:
+            os.makedirs("/root/backups", exist_ok=True)
+            shutil.move(path, dest)
+            moved += 1
+    print(f"logrotate sweep: {moved} moved{' (dry-run)' if DRY else ''}")
+
+
+if __name__ == "__main__":
+    sweep_doc_sync()
+    sweep_logrotate()

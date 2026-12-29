@@ -280,7 +280,13 @@ def normalise_netdata(form: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
     alarm = g("alarm", "unknown_alarm")
     chart = g("chart", "")
     status = g("status", "WARNING").upper()
-    target = f"{host} · {alarm}"
+    # Netdata alarm names embed the live value ("... = 98.9%"), so using the
+    # raw name in the dedupe key created a NEW issue for every distinct
+    # percentage of the same sustained alarm (Dec 13/16-18 duplicate storms,
+    # ROH-236 vs ROH-237). Strip the value for identity; keep it in details.
+    alarm_key = re.sub(r"\s*=\s*[\d.]+%?\s*$", "", alarm).strip()
+    alarm_key = re.sub(r"\s*\(was [^)]*\)\s*$", "", alarm_key).strip()
+    target = f"{host} · {alarm_key}"
     details = [
         f"- **Host**: `{host}`",
         f"- **Alarm**: `{alarm}`",
@@ -301,7 +307,7 @@ def normalise_netdata(form: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
     return {
         "source": "netdata",
         "target": target,
-        "target_id": f"{chart}|{alarm}",
+        "target_id": f"{chart}|{alarm_key}",
         "url": g("goto_url"),
         "monitor_type": "netdata-alarm",
         "status": status,
@@ -436,6 +442,11 @@ def handle_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
         if status in ("UP", "CLEAR"):
             if not row:
                 return {"ok": True, "action": "ignored-recovery-no-open-alert", "target": alert["target"]}
+            # Duplicate recovery webhooks (Kuma re-sends ~1s apart) must not
+            # comment twice or wake the agent twice for one recovery.
+            if str(row["last_status"] or "").upper() in ("UP", "CLEAR") and (now - float(row["last_event_at"] or 0)) < 3600:
+                record_event(alert["source"], alert["target"], status, "ignored-duplicate-recovery", row["issue_ident"])
+                return {"ok": True, "action": "ignored-duplicate-recovery", "issue": row["issue_ident"]}
             body = (
                 f"### Recovery detected — {alert['target']}\n\n"
                 f"- **Source**: `{alert['source']}`\n"
@@ -462,6 +473,12 @@ def handle_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
 
         # Down / WARNING / CRITICAL
         win = RESOURCE_DEDUPE_WINDOW_SEC if RESOURCE_TARGET_RE.search(alert["target"]) else DEDUPE_WINDOW_SEC
+        # Identical DOWN re-sent within 3 min is a duplicate webhook, not a
+        # new event: no comment, no wake. A DOWN after a recovery has
+        # last_status UP/CLEAR and passes through normally.
+        if row and str(row["last_status"] or "").upper() == status and (now - float(row["last_event_at"] or 0)) < 180:
+            record_event(alert["source"], alert["target"], status, "ignored-duplicate-alert", row["issue_ident"])
+            return {"ok": True, "action": "ignored-duplicate-alert", "issue": row["issue_ident"]}
         if row and (now - float(row["opened_at"])) <= win and row["issue_id"]:
             body = (
                 f"### Repeat alert — {alert['target']} still `{alert['status']}`\n\n"

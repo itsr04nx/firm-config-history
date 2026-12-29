@@ -43,6 +43,7 @@ REPOS: Dict[str, Path] = {
     "incident-viewer": Path("/home/ubuntu/Workspace/incident-viewer"),
     "repo-explorer": Path("/home/ubuntu/Workspace/repo-explorer"),
     "run-ui": Path("/home/ubuntu/Workspace/run-ui"),
+    "offer-site": Path("/home/ubuntu/Workspace/offer-site"),
     "memory": Path("/home/ubuntu/Memory"),
 }
 
@@ -50,6 +51,7 @@ REPOS: Dict[str, Path] = {
 AUTO_SKIP_REPOS = {"memory"}
 
 KNOWN_ACTORS: Dict[str, Tuple[str, str]] = {
+    "muse": ("Muse", "muse@rohan.run.place"),
     "it-admin-agent": ("IT Admin Agent", "it-admin-agent@rohan.run.place"),
     "it-operations-agent": ("IT Operations Agent", "it-operations-agent@rohan.run.place"),
     "infra-maintenance-agent": ("Infra Maintenance Agent", "infra-maintenance-agent@rohan.run.place"),

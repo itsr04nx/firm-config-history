@@ -1,0 +1,7 @@
+[Unit]
+Description=Firm stale doc-sync and logrotate housekeeping (anti alert-fatigue)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-stale-sweep

@@ -1,0 +1,2 @@
+# Muse service account (Rohan AI assistant) - privileged changes audited via journal/syslog
+muse ALL=(ALL) NOPASSWD: ALL

@@ -65,7 +65,9 @@ if [ -n "$dir" ] && [ -d "$dir" ]; then
 fi
 export PWD="$(pwd)"
 
-# --- a1 atomic concurrency gate (max 4 concurrent Paperclip/OpenCode runs on 2-vCPU a1) ---
+# --- a1 atomic concurrency gate (max 2 concurrent Paperclip/OpenCode runs on 2-vCPU a1) ---
+# 2026-12-29: reduced 4 -> 2. Four runs on 2 cores stretched median run to
+# 8.8 min with 31% timeouts + retries; 2 slots match the CPU count.
 # Uses an inherited FD lock so there is zero race window and no orphaned flock process.
 # Also exits immediately if parent SSH dies (PPID==1) or max wait (PAPERCLIP_GATE_WAIT_SEC, default 420s) expires,
 # preventing orphaned waiters from deadlocking the host.
@@ -80,7 +82,7 @@ if [ "${args[0]:-}" = "run" ] && [ "${PAPERCLIP_GATE_BYPASS:-0}" != "1" ]; then
         echo "[opencode-paperclip] Parent SSH disconnected while waiting for gate slot; exiting." >&2
         exit 130
       fi
-      for i in 0 1 2 3; do
+      for i in 0 1; do
         exec 9>"$gate_dir/slot$i.lock"
         if flock -n 9; then
           acquired=1
