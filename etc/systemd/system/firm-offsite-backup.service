@@ -1,0 +1,11 @@
+[Unit]
+Description=Firm offsite encrypted restic backup to Backblaze B2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-offsite-backup.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4h
