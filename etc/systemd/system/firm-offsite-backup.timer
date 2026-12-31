@@ -1,8 +1,8 @@
 [Unit]
-Description=Nightly Firm offsite backup (04:15 UTC, after on-host backup jobs)
+Description=Nightly Firm offsite backup (04:45 UTC, staggered after micro-1, after on-host backup jobs)
 
 [Timer]
-OnCalendar=*-*-* 04:15:00 UTC
+OnCalendar=*-*-* 04:45:00 UTC
 RandomizedDelaySec=10min
 Persistent=true
 

@@ -6,6 +6,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/firm-offsite-backup.sh
+# Exit 75 = B2 daily cap exceeded, backup deferred to next scheduled run.
+# Declared success so the unit does not sit failed (jobs 503) for ~24h;
+# jobs shows it degraded, and the Healthchecks drop-in only pings
+# success on EXIT_STATUS=0, so a missed backup still dead-man alerts.
+SuccessExitStatus=75
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=4h
