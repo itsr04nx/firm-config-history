@@ -1,0 +1,73 @@
+#!/usr/bin/python3
+"""firm-docs MCP server (stdio, stdlib only).
+
+Exposes one tool, firm_docs_search, backed by the micro-2 RAG API
+(Tailscale-only). For Paperclip/OpenCode/myai agents: configure as an
+MCP stdio server running this script on a1 or micro-2.
+"""
+import json, os, sys, urllib.parse, urllib.request
+
+BASE = os.environ.get("FIRM_DOCS_URL", "http://100.107.161.3:8471")
+TOOL = {
+    "name": "firm_docs_search",
+    "description": "Search Firm documentation (Memory runbooks) by meaning. "
+                   "Use before grepping markdown for rollback, incident, "
+                   "service, DNS, backup, or agent procedures. Returns "
+                   "path, heading, snippet and score for citation.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Natural-language question"},
+            "k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 10},
+        },
+        "required": ["query"],
+    },
+}
+
+def search(query, k=5):
+    url = BASE + "/search?" + urllib.parse.urlencode({"q": query, "k": max(1, min(10, int(k)))})
+    with urllib.request.urlopen(url, timeout=30) as r:
+        data = json.load(r)
+    lines = [f"index commit {str(data['index'].get('commit','?'))[:12]} "
+             f"files={data['index'].get('files')} chunks={data['index'].get('chunks')} "
+             f"elapsed={data['elapsed_s']}s"]
+    for r in data["results"]:
+        lines.append(f"\n{r['path']} :: {r['heading']} (score {r['score']})\n{r['snippet']}")
+    return "\n".join(lines)
+
+def reply(mid, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method, mid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        reply(mid, {"protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "firm-docs", "version": "1.0.0"}})
+    elif method == "tools/list":
+        reply(mid, {"tools": [TOOL]})
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        args = params.get("arguments") or {}
+        if params.get("name") != "firm_docs_search":
+            reply(mid, {"content": [{"type": "text", "text": "unknown tool"}], "isError": True})
+            continue
+        try:
+            text = search(args.get("query", ""), args.get("k", 5))
+            reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})
+        except Exception as exc:  # noqa: BLE001
+            reply(mid, {"content": [{"type": "text", "text": f"firm-docs error: {exc}"}], "isError": True})
+    elif method == "ping":
+        reply(mid, {})
+    elif mid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32601, "message": f"method not found: {method}"}}) + "\n")
+        sys.stdout.flush()
