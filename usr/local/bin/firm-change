@@ -44,6 +44,8 @@ REPOS: Dict[str, Path] = {
     "repo-explorer": Path("/home/ubuntu/Workspace/repo-explorer"),
     "run-ui": Path("/home/ubuntu/Workspace/run-ui"),
     "offer-site": Path("/home/ubuntu/Workspace/offer-site"),
+    "firm-site": Path("/home/ubuntu/Workspace/firm-site"),
+    "firm-brand": Path("/home/ubuntu/Workspace/firm-brand"),
     "memory": Path("/home/ubuntu/Memory"),
 }
 
