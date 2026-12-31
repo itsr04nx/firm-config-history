@@ -27,6 +27,7 @@ for v in B2_ACCOUNT_ID B2_ACCOUNT_KEY RESTIC_REPOSITORY RESTIC_PASSWORD; do
   fi
 done
 export B2_ACCOUNT_ID B2_ACCOUNT_KEY RESTIC_REPOSITORY RESTIC_PASSWORD
+export HOME=/root  # restic cache under /root/.cache, speeds repeat runs
 PROFILE="${FIRM_PROFILE:-a1}"
 INCLUDE_WORKSPACES="${INCLUDE_WORKSPACES:-0}"
 
@@ -40,6 +41,7 @@ sqlite_backup() { # src dest-name — consistent online backup, no WAL sidecars
 }
 
 PATHS=()
+WS_PATHS=()
 EXCLUDES=(--exclude '*.bak*' --exclude '*_backup*' --exclude '.cache'
           --exclude '*/run-logs' --exclude '*/mail-logs' --exclude '*.db-wal'
           --exclude '*.db-shm' --exclude '*/locks')
@@ -80,8 +82,10 @@ if [ "$PROFILE" = "a1" ]; then
   )
   EXCLUDES+=(--exclude "$WS/authelia/config/authelia.db")
   if [ "$INCLUDE_WORKSPACES" = "1" ]; then
-    # shellcheck disable=SC2206
-    PATHS+=(/home/ubuntu/Backups/user-workspaces/*_latest.tar.zst)
+    # Resolve *_latest symlinks: restic would otherwise store only the links.
+    for f in /home/ubuntu/Backups/user-workspaces/*_latest.tar.zst; do
+      [ -e "$f" ] && WS_PATHS+=("$(readlink -f "$f")")
+    done
   fi
 elif [ "$PROFILE" = "micro1" ]; then
   sqlite_backup /home/ubuntu/ai-gateway/data/gateway.db gateway.db
@@ -98,11 +102,18 @@ if ! restic snapshots >/dev/null 2>&1; then
   restic init
 fi
 
-log "backing up profile=$PROFILE paths=${#PATHS[@]}"
+log "backing up profile=$PROFILE paths=${#PATHS[@]} workspace_tarballs=${#WS_PATHS[@]}"
 restic backup --compression auto --tag firm-offsite --tag "$PROFILE" \
   "${EXCLUDES[@]}" "${PATHS[@]}"
+if [ "${#WS_PATHS[@]}" -gt 0 ]; then
+  # Separate snapshot/retention: tarballs are ~2GiB/day of churn; keep-last 3
+  # bounds B2 use (~6GiB) inside the 10GB free tier.
+  restic backup --compression auto --tag firm-workspaces --tag "$PROFILE" \
+    "${WS_PATHS[@]}"
+  restic forget --tag firm-workspaces --keep-last 3 --prune
+fi
 restic forget --tag firm-offsite --keep-daily 7 --keep-weekly 4 \
   --keep-monthly 3 --prune
 restic check
 log "done; latest snapshots:"
-restic snapshots --tag firm-offsite --latest 3
+restic snapshots --latest 3
