@@ -200,10 +200,10 @@ def _local_smtp_email(subject: str, body: str) -> None:
 def fallback_email(subject: str, body: str, dedupe_key: str = "") -> None:
     """Last-resort delivery if Paperclip is unreachable.
 
-    External egress first (Resend, when RESEND_API_KEY/ALERT_FROM/ALERT_TO
+    External egress first (Brevo, when BREVO_API_KEY/ALERT_FROM/ALERT_TO
     are configured in the environment or
     /etc/homelab-alert-ingest/alert-egress.env); otherwise, and on any
-    Resend error, the pre-existing local SMTP path. Rate/cooldown
+    Brevo error, the pre-existing local SMTP path. Rate/cooldown
     suppression inside firm_alert_egress is final (no local reroute).
     """
     if not CFG.get("email_fallback"):
@@ -224,7 +224,7 @@ def fallback_email(subject: str, body: str, dedupe_key: str = "") -> None:
 def notify_external(alert: Dict[str, Any], ident: str) -> None:
     """Page outside the Firm for a newly created SEV-1 / storm alert.
 
-    No-op until Resend is configured (no local copy is sent, so current
+    No-op until Brevo is configured (no local copy is sent, so current
     behaviour is unchanged). Dedupe key is the alert identity, so the
     egress cooldown collapses repeats for the same target.
     """
