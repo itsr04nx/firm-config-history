@@ -1,0 +1,6 @@
+[Unit]
+Description=Reap stuck agent docker stats/events/logs clients
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/firm-stuck-docker-reaper
