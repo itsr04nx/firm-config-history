@@ -68,7 +68,7 @@ if [ -r /etc/opencode-gateway-sync.secret ]; then
 import json, sqlite3, sys, urllib.request
 src, sec = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(src, timeout=10)
-row = c.execute("select value from credential where integration_id='opencode'").fetchone()
+row = c.execute("select value from credential where integration_id='opencode' and active=1 order by time_updated desc limit 1").fetchone()
 c.close()
 if row:
     cred = json.loads(row[0])
