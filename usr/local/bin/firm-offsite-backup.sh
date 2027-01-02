@@ -202,7 +202,8 @@ if [ "$PROFILE" = "a1" ]; then
     "$WS/authelia/data/dms/mail-data"
     "$WS/authelia/data/dms/mail-state"
     "$WS/authelia/data/dms/config"
-    "$WS/authelia/data/snappymail"
+    # SnappyMail relocated to micro-2 2027-01-02; covered by micro2 profile
+    # (/opt/snappymail), not the stale a1 copy under authelia/data/snappymail.
     "$WS/authelia/nginx/default.conf"
     "$WS/authelia/nginx/snippets"
     "$WS/authelia/nginx/ssl"
@@ -225,6 +226,9 @@ elif [ "$PROFILE" = "micro1" ]; then
   sqlite_backup /home/ubuntu/mailpit/data/mailpit.db mailpit.db
   PATHS+=("$STAGE" /home/ubuntu/ai-gateway/data/rf_router.json
           /home/ubuntu/ai-gateway/docker-compose.yml /etc/systemd/system)
+elif [ "$PROFILE" = "micro2" ]; then
+  # SnappyMail data + compose (relocated from a1 2027-01-02).
+  PATHS+=("$STAGE" /opt/snappymail /etc/systemd/system)
 else
   log "unknown FIRM_PROFILE=$PROFILE"; exit 1
 fi

@@ -69,11 +69,14 @@ export PWD="$(pwd)"
 # 2026-12-29: reduced 4 -> 2. Four runs on 2 cores stretched median run to
 # 8.8 min with 31% timeouts + retries; 2 slots match the CPU count.
 # Uses an inherited FD lock so there is zero race window and no orphaned flock process.
-# Also exits immediately if parent SSH dies (PPID==1) or max wait (PAPERCLIP_GATE_WAIT_SEC, default 420s) expires,
+# Also exits immediately if parent SSH dies (PPID==1) or max wait (PAPERCLIP_GATE_WAIT_SEC, default 300s) expires.
+# 2027-01-02: gate wait capped at 300s so queueing cannot consume the whole adapter
+# run timeout (600s+); exit 75 is retryable on the next heartbeat/cooldown instead of
+# a run that starts with no time left. Adapter timeouts raised per model tier to match.
 # preventing orphaned waiters from deadlocking the host.
 if [ "${args[0]:-}" = "run" ] && [ "${PAPERCLIP_GATE_BYPASS:-0}" != "1" ]; then
   gate_dir="${HOME:-/home/paperclip}/.paperclip-run-gate"
-  gate_max_wait="${PAPERCLIP_GATE_WAIT_SEC:-600}"
+  gate_max_wait="${PAPERCLIP_GATE_WAIT_SEC:-300}"
   gate_start=$(date +%s)
   if mkdir -p "$gate_dir" 2>/dev/null; then
     acquired=0
@@ -96,7 +99,7 @@ if [ "${args[0]:-}" = "run" ] && [ "${PAPERCLIP_GATE_BYPASS:-0}" != "1" ]; then
           echo "[opencode-paperclip] Timed out waiting ${gate_max_wait}s for concurrency gate slot." >&2
           exit 75
         fi
-        sleep 3
+        sleep $((3 + RANDOM % 4))
       fi
     done
   fi
