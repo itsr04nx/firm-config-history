@@ -60,10 +60,18 @@ def main(argv) -> int:
     if mode not in ("--start", "--fail", "--success", ""):
         mode = ""
     if not mode:
+        # systemd ExecStopPost: EXIT_CODE is a word ("exited"/"killed"),
+        # EXIT_STATUS is the numeric status. Reading EXIT_CODE as numeric
+        # made every bare invocation ping /fail (2027-01-02 incident).
+        exit_status = os.environ.get("EXIT_STATUS", "")
         exit_code = os.environ.get("EXIT_CODE", "")
         result = os.environ.get("SERVICE_RESULT", "")
-        mode = "--success" if exit_code in ("", "0") and result in ("", "success") else "--fail"
+        ok = result in ("", "success") and (
+            exit_status in ("", "0")
+            and exit_code in ("", "0", "exited"))
+        mode = "--success" if ok else "--fail"
     url = ping_url(check)
+    print(f"firm-hc-ping {check} {mode}", flush=True)
     if not url:
         return 0  # not configured yet: silent no-op
     if mode == "--start":
